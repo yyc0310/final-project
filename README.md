@@ -110,6 +110,21 @@ board run using menu `t` at 65 MHz.
 
 The total was 318.100 s, averaging 63.620 s per case.
 
+## Pre-merge performance baseline
+
+Use tag `softmax-v1.1-arty-a7-public5-pass` (commit `789e1e4`) as the team's
+baseline before merging NPU RTL and TFLM kernel changes. The Softmax lookup
+table, regression test, and board results are available at this tag.
+
+After integration, run `make test`, check that Vivado post-route setup and hold
+slack are non-negative, and run menu `t` on the Arty A7 to verify all five
+public cases. Record the integrated commit, clock frequency, total cycles, and
+elapsed time. Compare against the baseline of 20,676,514,057 cycles and
+318.100 s at 65 MHz. To check Softmax specifically, run menu `c` on public
+case 0 and compare the eight Softmax calls against 75,453,363 cycles.
+
+The course SIMD + AXI burst benchmark is a separate grading comparison.
+
 ## Three-person task assignment
 
 Replace the placeholders with team members' names before submitting the slides.
