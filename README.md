@@ -125,6 +125,24 @@ elapsed time. Compare against the baseline of 20,676,514,057 cycles and
 318.100 s at 65 MHz. To check Softmax specifically, run menu `c` on public
 case 0 and compare the eight Softmax calls against 75,453,363 cycles.
 
+Save the UART output from each menu command in a separate file, with one run
+per file. Pass the actual paths of those captures. For example, to compare the
+saved baseline captures against themselves on the board test machine, run:
+
+```sh
+python3 scripts/compare_board_uart.py \
+  Platform/build/softmax-ab/optimized-all.txt \
+  Platform/build/softmax-ab/optimized-c.txt > board-comparison.md
+```
+
+These captures are local build artifacts. After cloning, capture your own
+`t` and `c` runs and substitute their paths to generate the PR table.
+
+The script exits with an error on failed golden checks, missing output,
+inconsistent cycle totals or clock frequencies, or a Softmax call count other
+than eight. It computes elapsed time from cycles and the reported clock so
+the table can compare builds at different frequencies.
+
 The course SIMD + AXI burst benchmark is a separate grading comparison.
 
 ## Three-person task assignment
