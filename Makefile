@@ -1,11 +1,11 @@
 .DEFAULT_GOAL := sw_build
 
 VERILATOR ?= verilator
-.PHONY: prog run sw_build test test-rtl test-host
+.PHONY: prog run sw_build test test-rtl test-host test-softmax
 prog run sw_build:
 	$(MAKE) -C Platform $@
 
-test: test-rtl test-host
+test: test-rtl test-host test-softmax
 
 test-rtl:
 	@mkdir -p "$(CURDIR)/Platform/build"
@@ -19,3 +19,16 @@ test-rtl:
 
 test-host:
 	python3 tests/run_bert_public_host.py
+
+test-softmax:
+	@mkdir -p "$(CURDIR)/Platform/build"
+	@set -e; \
+		build_dir=$$(mktemp -d "$(CURDIR)/Platform/build/softmax_test.XXXXXX"); \
+		trap 'rm -rf "$$build_dir"' EXIT; \
+		$(CXX) -std=c++11 -O2 -UNDEBUG \
+			-IPlatform/sw/tflm_patches -Itflite-micro \
+			-Itflite-micro/third_party/gemmlowp \
+			tests/softmax_regression.cc \
+			tflite-micro/tensorflow/lite/kernels/internal/quantization_util.cc \
+			-o "$$build_dir/softmax_regression"; \
+		"$$build_dir/softmax_regression"

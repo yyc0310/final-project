@@ -64,6 +64,10 @@ the TFLM overlays against a software model of the NPU commands. Vivado checks
 post-route timing. The UART menu measures inference cycles and checks outputs
 on the board.
 
+Run `make test-softmax` to compare the lookup-table implementation with the
+original TFLM kernel. The regression covers BERT's 125-element rows, shapes on
+both sides of the lookup-table thresholds, and three input/output type pairs.
+
 The RTL simulation passed 28 SIMD cases and AXI read-error recovery across
 200 bursts. The host test passed all five public fixtures. The maximum
 absolute output error was 0.00000102 against a tolerance of 0.00010000.
@@ -76,9 +80,21 @@ The Arty A7 passed all five public cases in 25,099,824,660 cycles
 (386.151 s total, 77.23 s per case on average). The assignment's
 software-only example used 10.48× as many cycles for the same fixtures.
 
-Before the INT8 Softmax optimization, the `c` profile for public case 0 passed its golden check in
-5,008,642,822 cycles. FullyConnected accounted for 23.87%, Softmax for
-18.87%, Add for 17.12%, and BatchMatMul for 8.14% of the invocation.
+## Softmax board benchmark
+
+The reference firmware (`6e01ac7`) and lookup-table firmware (`56bc699`)
+both used the NPU, the same Arty A7-100T bitstream at 65 MHz, and public test
+case 0. Each firmware ran menu `b` for unprofiled inference and then menu
+`c` for operator profiling. Both runs passed the golden check for each
+firmware.
+
+| Measurement | Reference cycles | Lookup-table cycles | Cycle reduction |
+| --- | ---: | ---: | ---: |
+| End-to-end inference (menu `b`) | 5,007,664,450 | 4,134,230,557 | 17.44% |
+| Softmax, 8 calls (menu `c`) | 945,352,625 | 75,453,363 | 92.02% |
+
+Unprofiled inference took 77.040 s with the reference kernel and 63.603 s
+with the lookup table.
 
 ## Three-person task assignment
 
@@ -91,9 +107,8 @@ Each member presents their assigned work.
 | Member 2 | INT8 FullyConnected and BatchMatMul overlays in `Platform/sw/tflm_patches`, plus the shared driver in `Platform/sw/app/bert_matmul.h` | Host golden outputs and kernel-level profiling. Verify offsets, accumulator handling, requantization and fallback behavior. |
 | 314264019 | INT8 Softmax optimization, operator regression testing, and before-and-after performance measurement on the Arty A7. Owns the [Softmax overlay](Platform/sw/tflm_patches/tensorflow/lite/kernels/internal/reference/softmax.h) and its tests. | Compare operator outputs against the reference and verify all five public golden cases. Measure Softmax and end-to-end inference cycles before and after the optimization using the same board, bitstream, clock, and inputs. |
 
-For Softmax, 288 operator comparisons matched the reference element for
-element, and all five public golden cases passed on the host. The board
-comparison for the optimized kernel is pending.
+For Softmax, 360 operator comparisons matched the reference element for
+element, and all five public golden cases passed on the host.
 
 Members 1 and 2 coordinate changes to the CFU interface across the RTL, driver
 and test models. The commands use `funct3 = 0`.
