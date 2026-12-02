@@ -15,6 +15,27 @@
 namespace {
 
 template <class Input, class Output>
+void CheckAgainstReference(const tflite::SoftmaxParams& params,
+                           const tflite::RuntimeShape& shape,
+                           const std::vector<Input>& input,
+                           std::vector<Output>& expected,
+                           std::vector<Output>& actual) {
+  tflite::baseline_ops::Softmax(params, shape, input.data(), shape,
+                              expected.data());
+  tflite::reference_ops::Softmax(params, shape, input.data(), shape,
+                               actual.data());
+  assert(expected == actual);
+}
+
+tflite::SoftmaxParams MakeParams(double scale) {
+  tflite::SoftmaxParams params{};
+  tflite::PreprocessSoftmaxScaling(
+      1.0, scale, 5, &params.input_multiplier, &params.input_left_shift);
+  params.diff_min = -tflite::CalculateInputRadius(5, params.input_left_shift);
+  return params;
+}
+
+template <class Input, class Output>
 void CheckShape(int rows, int depth, std::mt19937& rng) {
   const int32_t dims[] = {rows, depth};
   const tflite::RuntimeShape shape(2, dims);
@@ -24,21 +45,51 @@ void CheckShape(int rows, int depth, std::mt19937& rng) {
   std::uniform_int_distribution<int> values(std::numeric_limits<Input>::min(),
                                              std::numeric_limits<Input>::max());
   for (double scale : {0.001, 0.02, 0.2, 0.9}) {
-    tflite::SoftmaxParams params{};
-    tflite::PreprocessSoftmaxScaling(
-        1.0, scale, 5, &params.input_multiplier, &params.input_left_shift);
-    params.diff_min = -tflite::CalculateInputRadius(5, params.input_left_shift);
+    const auto params = MakeParams(scale);
 
     for (bool constant_row : {false, true}) {
       for (auto& value : input) {
         value = constant_row ? Input{0} : static_cast<Input>(values(rng));
       }
-      tflite::baseline_ops::Softmax(params, shape, input.data(), shape,
-                                  expected.data());
-      tflite::reference_ops::Softmax(params, shape, input.data(), shape,
-                                   actual.data());
-      assert(expected == actual);
+      CheckAgainstReference(params, shape, input, expected, actual);
     }
+  }
+}
+
+void CheckAttentionRows() {
+  constexpr int kRows = 8;
+  constexpr int kDepth = 125;
+  constexpr int kMasked = std::numeric_limits<int8_t>::min();
+  constexpr int kMax = std::numeric_limits<int8_t>::max();
+  const int32_t dims[] = {kRows, kDepth};
+  const tflite::RuntimeShape shape(2, dims);
+  std::vector<int8_t> expected(kRows * kDepth);
+  std::vector<int8_t> actual(expected.size());
+
+  for (double scale : {0.2, 0.9}) {
+    const auto params = MakeParams(scale);
+    assert(kMax + params.diff_min - 1 >= kMasked);
+    assert(params.diff_min + 1 < 0);
+    assert(kMasked - kMax < params.diff_min);
+
+    std::vector<int8_t> single_valid(expected.size(), kMasked);
+    std::vector<int8_t> tied_maxima(expected.size(), kMasked);
+    std::vector<int8_t> cutoff(expected.size(), kMasked);
+    for (int row = 0; row < kRows; ++row) {
+      // Rotate the valid positions so the test covers both ends of a row.
+      const int first = row * (kDepth - 1) / (kRows - 1);
+      const int base = row * kDepth;
+      single_valid[base + first] = kMax;
+      cutoff[base + first] = kMax;
+      for (int i = 0; i < 3; ++i) {
+        tied_maxima[base + (first + i) % kDepth] = kMax;
+        cutoff[base + (first + i + 1) % kDepth] =
+            static_cast<int8_t>(kMax + params.diff_min + i - 1);
+      }
+    }
+    CheckAgainstReference(params, shape, single_valid, expected, actual);
+    CheckAgainstReference(params, shape, tied_maxima, expected, actual);
+    CheckAgainstReference(params, shape, cutoff, expected, actual);
   }
 }
 
@@ -54,5 +105,6 @@ int main() {
       CheckShape<uint8_t, uint8_t>(rows, depth, rng);
     }
   }
-  std::puts("All 360 Softmax comparisons matched element for element.");
+  CheckAttentionRows();
+  std::puts("All 366 Softmax comparisons matched element for element.");
 }

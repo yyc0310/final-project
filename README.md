@@ -67,6 +67,8 @@ on the board.
 Run `make test-softmax` to compare the lookup-table implementation with the
 original TFLM kernel. The regression covers BERT's 125-element rows, shapes on
 both sides of the lookup-table thresholds, and three input/output type pairs.
+It also covers attention rows with one unmasked position, tied maxima, and
+differences immediately below, at, and above `diff_min`.
 
 The RTL simulation passed 28 SIMD cases and AXI read-error recovery across
 200 bursts. The host test passed all five public fixtures. The maximum
@@ -136,7 +138,7 @@ Each member presents their assigned work.
 | Member 2 | INT8 FullyConnected and BatchMatMul overlays in `Platform/sw/tflm_patches`, plus the shared driver in `Platform/sw/app/bert_matmul.h` | Host golden outputs and kernel-level profiling. Verify offsets, accumulator handling, requantization and fallback behavior. |
 | 314264019 | INT8 Softmax optimization, operator regression testing, and before-and-after performance measurement on the Arty A7. Owns the [Softmax overlay](Platform/sw/tflm_patches/tensorflow/lite/kernels/internal/reference/softmax.h) and its tests. | Compare operator outputs against the reference and verify all five public golden cases. Measure Softmax and end-to-end inference cycles before and after the optimization using the same board, bitstream, clock, and inputs. |
 
-For Softmax, 360 operator comparisons matched the reference element for
+For Softmax, 366 operator comparisons matched the reference element for
 element, and all five public golden cases passed on the host.
 
 Members 1 and 2 coordinate changes to the CFU interface across the RTL, driver
