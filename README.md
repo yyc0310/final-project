@@ -76,7 +76,7 @@ The Arty A7 passed all five public cases in 25,099,824,660 cycles
 (386.151 s total, 77.23 s per case on average). The assignment's
 software-only example used 10.48× as many cycles for the same fixtures.
 
-The `c` profile for public case 0 passed its golden check in
+Before the INT8 Softmax optimization, the `c` profile for public case 0 passed its golden check in
 5,008,642,822 cycles. FullyConnected accounted for 23.87%, Softmax for
 18.87%, Add for 17.12%, and BatchMatMul for 8.14% of the invocation.
 
@@ -89,7 +89,7 @@ Each member presents their assigned work.
 | --- | --- | --- |
 | Member 1 | NPU RTL and AXI burst DMA in `Platform/hw/srcs/NPU.v` | RTL tests for signed SIMD, partial words and DMA errors. Post-route timing and resource utilization. |
 | Member 2 | INT8 FullyConnected and BatchMatMul overlays in `Platform/sw/tflm_patches`, plus the shared driver in `Platform/sw/app/bert_matmul.h` | Host golden outputs and kernel-level profiling. Verify offsets, accumulator handling, requantization and fallback behavior. |
-| Member 3 | SoC integration, board verification and performance profiling | Record five golden results, cycles and elapsed time at the reported clock. Compare accelerated and reference builds using the same fixtures and bitstream. |
+| 314264019 | INT8 Softmax optimization and correctness verification. Reuse fixed-point exponentials across rows through lookup tables in [the Softmax overlay](Platform/sw/tflm_patches/tensorflow/lite/kernels/internal/reference/softmax.h). | 288 operator comparisons matched the reference element for element. All five public golden cases passed on the host. Arty A7 Softmax cycle measurements are pending. |
 
 Members 1 and 2 coordinate changes to the CFU interface across the RTL, driver
 and test models. The commands use `funct3 = 0`.
@@ -107,7 +107,7 @@ failure. Load the active B banks first, then load each A row and compute its
 sums against those banks. DMA reads whole words and the final SIMD word masks
 elements beyond the configured depth.
 
-Member 3 runs `make test` before programming the integrated revision and
+The team runs `make test` before programming the integrated revision and
 records the commit alongside the board and Vivado results. Use menu `b` for
 quick latency checks, `c` for per-operator profiling, and `t` for final
 validation of all five public inputs.
