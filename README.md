@@ -76,7 +76,7 @@ Vivado 2024.1 completed bitstream generation for the Arty A7-100T at
 65 MHz. Post-route WNS was +0.089 ns and WHS was +0.008 ns. The NPU
 used 2,204 LUTs, 711 registers, and five RAMB36 blocks.
 
-The Arty A7 passed all five public cases in 25,099,824,660 cycles
+Before the Softmax optimization, the Arty A7 passed all five public cases in 25,099,824,660 cycles
 (386.151 s total, 77.23 s per case on average). The assignment's
 software-only example used 10.48× as many cycles for the same fixtures.
 
@@ -95,6 +95,20 @@ firmware.
 
 Unprofiled inference took 77.040 s with the reference kernel and 63.603 s
 with the lookup table.
+
+The lookup-table firmware also passed all five public golden cases in one
+board run using menu `t` at 65 MHz.
+
+| Public case | Cycles | Golden check |
+| --- | ---: | --- |
+| 0 | 4,135,670,612 | PASS |
+| 1 | 4,136,108,904 | PASS |
+| 2 | 4,134,465,005 | PASS |
+| 3 | 4,134,404,452 | PASS |
+| 4 | 4,135,865,084 | PASS |
+| **Total** | **20,676,514,057** | **5/5 PASS** |
+
+The total was 318.100 s, averaging 63.620 s per case.
 
 ## Three-person task assignment
 
