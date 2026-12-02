@@ -89,7 +89,11 @@ Each member presents their assigned work.
 | --- | --- | --- |
 | Member 1 | NPU RTL and AXI burst DMA in `Platform/hw/srcs/NPU.v` | RTL tests for signed SIMD, partial words and DMA errors. Post-route timing and resource utilization. |
 | Member 2 | INT8 FullyConnected and BatchMatMul overlays in `Platform/sw/tflm_patches`, plus the shared driver in `Platform/sw/app/bert_matmul.h` | Host golden outputs and kernel-level profiling. Verify offsets, accumulator handling, requantization and fallback behavior. |
-| 314264019 | INT8 Softmax optimization and correctness verification. Reuse fixed-point exponentials across rows through lookup tables in [the Softmax overlay](Platform/sw/tflm_patches/tensorflow/lite/kernels/internal/reference/softmax.h). | 288 operator comparisons matched the reference element for element. All five public golden cases passed on the host. Arty A7 Softmax cycle measurements are pending. |
+| 314264019 | INT8 Softmax optimization, operator regression testing, and before-and-after performance measurement on the Arty A7. Owns the [Softmax overlay](Platform/sw/tflm_patches/tensorflow/lite/kernels/internal/reference/softmax.h) and its tests. | Compare operator outputs against the reference and verify all five public golden cases. Measure Softmax and end-to-end inference cycles before and after the optimization using the same board, bitstream, clock, and inputs. |
+
+For Softmax, 288 operator comparisons matched the reference element for
+element, and all five public golden cases passed on the host. The board
+comparison for the optimized kernel is pending.
 
 Members 1 and 2 coordinate changes to the CFU interface across the RTL, driver
 and test models. The commands use `funct3 = 0`.
