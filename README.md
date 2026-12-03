@@ -116,6 +116,17 @@ board run using menu `t` at 65 MHz.
 
 The total was 318.100 s, averaging 63.620 s per case.
 
+## Experimental AXI burst scheduling
+
+The DMA computes the burst length when accepting a load command or completing
+the preceding burst. In the no-stall RTL test, a 4,096-byte load starting four
+bytes before a 4 KiB boundary uses five bursts. The first address handshake
+and each subsequent burst handshake arrive one cycle sooner, reducing the
+load from 1,036 to 1,031 cycles. `make test-rtl` also checks address stability
+under backpressure and verifies that a read error prevents the next burst.
+At 65 MHz, the experimental build met post-route timing with WNS +0.102 ns
+and WHS +0.017 ns. The DMA cycle comparison was measured in RTL simulation.
+
 ## Pre-merge performance baseline
 
 Use tag `softmax-v1.1-arty-a7-public5-pass` (commit `789e1e4`) as the team's
@@ -159,15 +170,15 @@ Each member presents their assigned work.
 
 | Owner | Scope | Acceptance evidence |
 | --- | --- | --- |
-| Member 1 | NPU RTL and AXI burst DMA in `Platform/hw/srcs/NPU.v` | RTL tests for signed SIMD, partial words and DMA errors. Post-route timing and resource utilization. |
+| Member 1 | NPU SIMD MAC datapath in `Platform/hw/srcs/NPU.v` and post-route timing closure. | RTL tests for signed SIMD and partial words. Post-route timing and resource utilization. |
 | Member 2 | INT8 FullyConnected and BatchMatMul overlays in `Platform/sw/tflm_patches`, plus the shared driver in `Platform/sw/app/bert_matmul.h` | Host golden outputs and kernel-level profiling. Verify offsets, accumulator handling, requantization and fallback behavior. |
-| 314264019 | INT8 Softmax optimization, operator regression testing, and before-and-after performance measurement on the Arty A7. Owns the [Softmax overlay](Platform/sw/tflm_patches/tensorflow/lite/kernels/internal/reference/softmax.h) and its tests. | Compare operator outputs against the reference and verify all five public golden cases. Measure Softmax and end-to-end inference cycles before and after the optimization using the same board, bitstream, clock, and inputs. |
+| 314264019 | AXI burst DMA read scheduling and RTL verification in `Platform/hw/srcs/NPU.v`. INT8 Softmax optimization, regression testing, and Arty A7 benchmarking. | Measure DMA load cycles and verify 4 KiB splits, AXI backpressure, and read-error recovery. Compare Softmax outputs with the reference, verify all five public cases, and measure before-and-after inference cycles. |
 
 For Softmax, 366 operator comparisons matched the reference element for
 element, and all five public golden cases passed on the host.
 
-Members 1 and 2 coordinate changes to the CFU interface across the RTL, driver
-and test models. The commands use `funct3 = 0`.
+The RTL, DMA, and TFLM owners coordinate CFU interface changes across the
+datapath, driver, and test models. The commands use `funct3 = 0`.
 
 | Command (`funct7`) | `rs1` | `rs2` | Result |
 | --- | --- | --- | --- |

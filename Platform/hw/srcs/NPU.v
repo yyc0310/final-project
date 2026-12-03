@@ -66,7 +66,7 @@ module NPU (
 );
     // CUSTOM-0 funct3=0: 5 scalar add, 16 configure, 17 load A, 18 load B,
     // 19 dot, 20 read sum. Offsets are packed as two signed 9-bit fields.
-    localparam [3:0] IDLE = 0, REPLY = 1, BURST = 2, ADDRESS = 3,
+    localparam [3:0] IDLE = 0, REPLY = 1, ADDRESS = 3,
                      READ = 4, DRAIN = 5, MAC = 6;
     reg [3:0] state;
     reg [10:0] words;
@@ -84,8 +84,12 @@ module NPU (
     (* ram_style = "block" *) reg [31:0] a_mem [0:1023];
     wire [31:0] sums [0:3];
 
-    wire [10:0] remaining = words - load_index;
-    wire [10:0] to_boundary = 11'd1024 - {1'b0, M_AXI_ARADDR[11:2]};
+    wire [31:0] next_addr = M_AXI_ARADDR + 32'd4;
+    wire [10:0] next_index = load_index + 11'd1;
+    // Prepare the address and burst length together before asserting ARVALID.
+    wire [9:0] burst_page_word = state == IDLE ? rs1_i[11:2] : next_addr[11:2];
+    wire [10:0] remaining = state == IDLE ? words : words - next_index;
+    wire [10:0] to_boundary = 11'd1024 - {1'b0, burst_page_word};
     wire [10:0] limited = remaining < to_boundary ? remaining : to_boundary;
     wire [8:0] burst_words = limited > 11'd256 ? 9'd256 : limited[8:0];
     wire accepted = state == READ && M_AXI_RVALID;
@@ -228,7 +232,8 @@ module NPU (
                                     load_b <= funct7_i == 18;
                                     load_index <= 0;
                                     read_error <= 0;
-                                    state <= BURST;
+                                    burst_left <= burst_words;
+                                    state <= ADDRESS;
                                 end
                             end
                             19: begin
@@ -245,24 +250,23 @@ module NPU (
                         endcase
                     end else NPU_out <= 1;
                 end
-                BURST: begin
-                    burst_left <= burst_words;
-                    state <= ADDRESS;
-                end
                 ADDRESS: if (M_AXI_ARREADY) state <= READ;
                 READ: if (M_AXI_RVALID) begin
                     if (M_AXI_RRESP != 0 || M_AXI_RID != 0) read_error <= 1;
-                    load_index <= load_index + 11'd1;
+                    load_index <= next_index;
                     burst_left <= burst_left - 9'd1;
-                    M_AXI_ARADDR <= M_AXI_ARADDR + 32'd4;
+                    M_AXI_ARADDR <= next_addr;
                     if (M_AXI_RLAST) begin
                         if (burst_left != 1 || read_error ||
                             M_AXI_RRESP != 0 || M_AXI_RID != 0) begin
                             NPU_out <= 1;
                             state <= REPLY;
-                        end else if (load_index + 11'd1 == words)
+                        end else if (next_index == words)
                             state <= REPLY;
-                        else state <= BURST;
+                        else begin
+                            burst_left <= burst_words;
+                            state <= ADDRESS;
+                        end
                     end else if (burst_left == 1) begin
                         NPU_out <= 1;
                         state <= DRAIN;
