@@ -74,6 +74,11 @@ both sides of the lookup-table thresholds, and three input/output type pairs.
 It also covers attention rows with one unmasked position, tied maxima, and
 differences immediately below, at, and above `diff_min`.
 
+Run `make test-add` to compare the experimental INT8 ADD lookup-table path with
+the original kernel. The test covers every INT8 input pair, quantization
+offsets and activation bounds, the 1,024-element lookup threshold, and
+in-place output on either input buffer.
+
 The RTL simulation passed 28 SIMD cases and AXI read-error recovery across
 200 bursts. The host test passed all five public fixtures. The maximum
 absolute output error was 0.00000102 against a tolerance of 0.00010000.
@@ -115,6 +120,21 @@ board run using menu `t` at 65 MHz.
 | **Total** | **20,676,514,057** | **5/5 PASS** |
 
 The total was 318.100 s, averaging 63.620 s per case.
+
+## Experimental INT8 ADD optimization
+
+Large non-broadcast INT8 additions use two 256-entry lookup tables for the
+input scaling. The kernel uses the existing fixed-point output rounding and
+activation clamp.
+
+Both firmware builds passed public case 0 on the same Arty A7-100T and
+bitstream at 65 MHz. Menu `c` measured 67 ADD calls, which accounted for
+20.74% of the baseline inference cycles.
+
+| Profile measurement | Before ADD lookup | With ADD lookup | Cycle reduction |
+| --- | ---: | ---: | ---: |
+| ADD (67 calls) | 857,656,522 | 721,598,616 | 15.86% |
+| Profiled inference (case 0) | 4,136,195,124 | 4,004,633,602 | 3.18% |
 
 ## Pre-merge performance baseline
 

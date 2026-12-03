@@ -1,11 +1,11 @@
 .DEFAULT_GOAL := sw_build
 
 VERILATOR ?= verilator
-.PHONY: prog run sw_build test test-rtl test-host test-softmax test-uart
+.PHONY: prog run sw_build test test-rtl test-host test-softmax test-uart test-add
 prog run sw_build:
 	$(MAKE) -C Platform $@
 
-test: test-rtl test-host test-softmax test-uart
+test: test-rtl test-host test-softmax test-uart test-add
 
 test-rtl:
 	@mkdir -p "$(CURDIR)/Platform/build"
@@ -35,3 +35,16 @@ test-softmax:
 
 test-uart:
 	python3 tests/test_compare_board_uart.py
+
+test-add:
+	@mkdir -p "$(CURDIR)/Platform/build"
+	@set -e; \
+		build_dir=$$(mktemp -d "$(CURDIR)/Platform/build/add_test.XXXXXX"); \
+		trap 'rm -rf "$$build_dir"' EXIT; \
+		$(CXX) -std=c++11 -O2 -UNDEBUG \
+			-IPlatform/sw/tflm_patches -Itflite-micro \
+			-Itflite-micro/third_party/gemmlowp \
+			tests/add_regression.cc \
+			tflite-micro/tensorflow/lite/kernels/internal/quantization_util.cc \
+			-o "$$build_dir/add_regression"; \
+		"$$build_dir/add_regression"
