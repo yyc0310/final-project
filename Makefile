@@ -1,11 +1,11 @@
 .DEFAULT_GOAL := sw_build
 
 VERILATOR ?= verilator
-.PHONY: prog run sw_build test test-rtl test-host test-softmax
+.PHONY: prog run sw_build test test-rtl test-host test-softmax test-uart
 prog run sw_build:
 	$(MAKE) -C Platform $@
 
-test: test-rtl test-host test-softmax
+test: test-rtl test-host test-softmax test-uart
 
 test-rtl:
 	@mkdir -p "$(CURDIR)/Platform/build"
@@ -32,3 +32,6 @@ test-softmax:
 			tflite-micro/tensorflow/lite/kernels/internal/quantization_util.cc \
 			-o "$$build_dir/softmax_regression"; \
 		"$$build_dir/softmax_regression"
+
+test-uart:
+	python3 tests/test_compare_board_uart.py

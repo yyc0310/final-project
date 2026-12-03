@@ -9,6 +9,10 @@ Use the RV32 toolchain and Vivado required by the course platform. The default
 build embeds the provided model and enables the accelerator. The local
 `Platform/sw/project.mk` can override the defaults.
 
+The course requires clock frequencies in 5 MHz increments. After changing
+`PLATFORM_CLOCK_HZ` in `Platform/sw/app/platform_config.h`, rerun `make prog`
+and verify non-negative post-route setup and hold slack.
+
 ```sh
 make -j4 sw_build
 make prog
@@ -142,6 +146,9 @@ The script exits with an error on failed golden checks, missing output,
 inconsistent cycle totals or clock frequencies, or a Softmax call count other
 than eight. It computes elapsed time from cycles and the reported clock so
 the table can compare builds at different frequencies.
+
+Run `make test-uart` to exercise the comparison tool with generated captures.
+This check also runs as part of `make test` and requires only Python.
 
 The course SIMD + AXI burst benchmark is a separate grading comparison.
 
