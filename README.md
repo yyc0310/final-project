@@ -139,6 +139,10 @@ All six runs passed the golden check.
 
 The median decreased by 2,378,883 cycles (0.0575%), or 36.598 ms.
 
+The DMA bitstream also passed all five public cases in a single menu `t` run
+at 65 MHz with the same firmware. The verified total was 20,667,732,658 cycles
+(317.965 s), 0.0425% fewer cycles than the original bitstream's five-case run.
+
 ## Pre-merge performance baseline
 
 Use tag `softmax-v1.1-arty-a7-public5-pass` (commit `789e1e4`) as the team's
@@ -177,20 +181,32 @@ The course SIMD + AXI burst benchmark is a separate grading comparison.
 
 ## Three-person task assignment
 
-Replace the placeholders with team members' names before submitting the slides.
 Each member presents their assigned work.
 
-| Owner | Scope | Acceptance evidence |
-| --- | --- | --- |
-| Member 1 | NPU SIMD MAC datapath in `Platform/hw/srcs/NPU.v` and post-route timing closure. | RTL tests for signed SIMD and partial words. Post-route timing and resource utilization. |
-| Member 2 | INT8 FullyConnected and BatchMatMul overlays in `Platform/sw/tflm_patches`, plus the shared driver in `Platform/sw/app/bert_matmul.h` | Host golden outputs and kernel-level profiling. Verify offsets, accumulator handling, requantization and fallback behavior. |
-| 314264019 | AXI burst DMA read scheduling and RTL verification in `Platform/hw/srcs/NPU.v`. INT8 Softmax optimization, regression testing, and Arty A7 benchmarking. | Measure DMA load cycles and verify 4 KiB splits, AXI backpressure, and read-error recovery. Compare Softmax outputs with the reference, verify all five public cases, and measure before-and-after inference cycles. |
+| Owner | Focus | Scope | Acceptance evidence |
+| --- | --- | --- | --- |
+| 314554053 (Member 1) | Hardware acceleration | Owns the NPU microarchitecture and AXI burst DMA in `Platform/hw/srcs/NPU.v`, including the 2D MAC or systolic datapath, on-chip buffers, hardware post-processing and writeback, and timing closure. Evaluate cache coherence and clock tuning as needed. | Verilator (`make test-rtl`), non-negative Vivado post-route WNS and WHS, and resource utilization reports. |
+| 314551151 (Member 2) | Hardware/software co-design | Owns INT8 FullyConnected and BatchMatMul overlays, the shared driver in `Platform/sw/app/bert_matmul.h`, and firmware integration of the CFU interface. Optimize cache maintenance and data movement, including weight buffers and the `K = 125` attention path. | Host golden outputs (`make test-host`), kernel regression tests, and Arty A7 per-operator measurements (`c`). |
+| 314264019 (Member 3) | CPU kernel acceleration | Owns the INT8 Softmax, Add, Mul, Transpose, and Mean/Reduce optimization work, operator regression tests, and before-and-after performance profiling. | Compare optimized kernels with the reference element for element, verify all five public golden cases, and measure operator and end-to-end cycles under matched board conditions. |
 
-For Softmax, 366 operator comparisons matched the reference element for
-element, and all five public golden cases passed on the host.
+### Optimization roadmap
 
-The RTL, DMA, and TFLM owners coordinate CFU interface changes across the
-datapath, driver, and test models. The commands use `funct3 = 0`.
+- **314264019** completed Softmax lookup-table optimization. All 366 operator
+  comparisons matched the reference and all five public cases passed on the
+  host and Arty A7. The contiguous INT8 ADD lookup-table prototype in
+  `exp/int8-add-lut` passed 288 operator comparisons and Arty A7 case 0.
+  Future CPU work includes scalar and attention-mask ADD broadcast paths,
+  scalar and LayerNorm MUL paths, transpose fast paths for `[0, 2, 1, 3]`,
+  and contiguous Mean/Reduce for 512-element rows. Profile each candidate
+  and preserve the reference kernel's rounding.
+- **314554053 and 314551151** coordinate changes to the CFU commands and data
+  formats. Mirror interface changes in `tests/bert_public_host.cc` so the
+  Verilator and Host tests can run against the same command contract.
+- **314551151 and 314264019** coordinate transpose work in
+  `batch_matmul.cc`, where CPU kernel changes can affect the NPU driver's
+  data layout and staging.
+
+The current CFU commands use `funct3 = 0`.
 
 | Command (`funct7`) | `rs1` | `rs2` | Result |
 | --- | --- | --- | --- |
