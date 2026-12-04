@@ -127,6 +127,18 @@ under backpressure and verifies that a read error prevents the next burst.
 At 65 MHz, the experimental build met post-route timing with WNS +0.102 ns
 and WHS +0.017 ns. The DMA cycle comparison was measured in RTL simulation.
 
+For end-to-end validation, the original and DMA-optimized bitstreams used
+the same Softmax-optimized firmware on the same Arty A7-100T at 65 MHz.
+Each ran public case 0 three times through menu `b` with profiling disabled.
+All six runs passed the golden check.
+
+| Bitstream | Median cycles | Min–max cycles | Median time |
+| --- | ---: | ---: | ---: |
+| Original | 4,135,679,982 | 4,135,676,648–4,135,682,126 | 63.625846 s |
+| DMA scheduling (`e9c0e7d`) | 4,133,301,099 | 4,133,295,928–4,133,309,198 | 63.589248 s |
+
+The median decreased by 2,378,883 cycles (0.0575%), or 36.598 ms.
+
 ## Pre-merge performance baseline
 
 Use tag `softmax-v1.1-arty-a7-public5-pass` (commit `789e1e4`) as the team's
