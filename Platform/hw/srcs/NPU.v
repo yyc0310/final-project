@@ -64,11 +64,19 @@ module NPU (
     input M_AXI_RVALID,
     output M_AXI_RREADY
 );
-    // CUSTOM-0 funct3=0: 5 scalar add, 16 configure, 17 load A, 18 load B,
-    // 19 dot, 20 read sum, 21 configure output, 22 set bank bias, 23 write.
+    // CUSTOM-0 funct3=0:
+    //   v1 legacy: 5 scalar add, 16 configure, 17 load A, 18 load B, 19 dot,
+    //              20 read sum, 21 configure output, 22 set bank bias, 23 write.
+    //   v2 2D core: 21 configure output (shared), 24 CFG_DIM, 25 CFG_OFFSET,
+    //               27 CFG_ADDR_AB, 28 CFG_ADDR_CB, 29 CFG_STRIDE,
+    //               30 RUN_GEMM, 31 QUERY_STAT (plus 20 debug C_acc_buf read).
+    //   CFG_DIM rs2[31:16] flags:
+    //     [0] has_bias, [1] wb_en, [2] skip_cbo_b, [3] reuse_a,
+    //     [4] k_accum_init, [5] k_accum_last.
     localparam [3:0] IDLE = 0, REPLY = 1, BURST = 2, ADDRESS = 3,
                      READ = 4, DRAIN = 5, MAC = 6,
-                     WRITE_START = 7, WRITE_STREAM = 8;
+                     WRITE_START = 7, WRITE_STREAM = 8,
+                     V2_RUN = 9, V2_READ_C20 = 10;
     reg [3:0] state;
     reg [10:0] words;
     reg [1:0] tail;
@@ -91,17 +99,99 @@ module NPU (
     reg [2:0] write_count, write_index;
     integer bias_bank;
 
+    reg [31:0] v1_araddr;
+    reg [15:0] cfg_M, cfg_N, cfg_K, cfg_flags;
+    reg signed [8:0] cfg_a_off, cfg_b_off;
+    reg [31:0] cfg_addr_A, cfg_addr_B, cfg_addr_C, cfg_addr_bias;
+    reg [31:0] cfg_stride_A, cfg_stride_C;
+    reg        dim_valid, last_mode_v2, core_start;
+    reg [1:0]  core_mode;
+
+    wire v2_active = (state == V2_RUN);
+    wire dbg_rd_en = (state == IDLE) && NPU_start && (funct3_i == 4'd0) &&
+                     (funct7_i == 32'd20) && last_mode_v2;
+
+    wire core_done, core_error, core_busy;
+    wire [31:0] core_dbg_rd_data;
+    wire [31:0] stat_dma_cycles, stat_mac_cycles, stat_wb_cycles;
+    wire [31:0] stat_overlap_cycles, stat_total_cycles;
+    wire        core_post_rst_n, core_post_in_valid;
+    wire signed [31:0] core_post_in_acc, core_post_in_bias;
+    wire        core_wb_start_valid;
+    wire [31:0] core_wb_start_addr, core_wb_start_bytes;
+    wire [31:0] core_araddr;
+    wire [7:0]  core_arlen;
+    wire        core_arvalid, core_rready;
+
     wire post_in_ready, post_valid, post_ready;
     wire [7:0] post_data;
     wire write_start_ready, write_done, write_error;
     wire [31:0] write_awaddr, write_wdata;
     wire write_awvalid, write_wvalid, write_wlast;
 
+    npu_core_2d core_2d (
+        .clk                 (clk),
+        .rst_n               (rst_n),
+        .start               (core_start),
+        .mode                (core_mode),
+        .cfg_M               (cfg_M),
+        .cfg_N               (cfg_N),
+        .cfg_K               (cfg_K),
+        .cfg_has_bias        (cfg_flags[0]),
+        .cfg_wb_en           (cfg_flags[1]),
+        .cfg_reuse_a         (cfg_flags[3]),
+        .cfg_k_accum_init    (cfg_flags[4]),
+        .cfg_k_accum_last    (cfg_flags[5]),
+        .cfg_a_off           (cfg_a_off),
+        .cfg_b_off           (cfg_b_off),
+        .cfg_addr_A          (cfg_addr_A),
+        .cfg_addr_B          (cfg_addr_B),
+        .cfg_addr_C          (cfg_addr_C),
+        .cfg_addr_bias       (cfg_addr_bias),
+        .cfg_stride_A        (cfg_stride_A),
+        .cfg_stride_C        (cfg_stride_C),
+        .done                (core_done),
+        .error               (core_error),
+        .busy                (core_busy),
+        .dbg_rd_en           (dbg_rd_en),
+        .dbg_rd_row          (rs1_i[6:0]),
+        .dbg_rd_col          (rs2_i[3:0]),
+        .dbg_rd_data         (core_dbg_rd_data),
+        .stat_dma_cycles     (stat_dma_cycles),
+        .stat_mac_cycles     (stat_mac_cycles),
+        .stat_wb_cycles      (stat_wb_cycles),
+        .stat_overlap_cycles (stat_overlap_cycles),
+        .stat_total_cycles   (stat_total_cycles),
+        .post_rst_n          (core_post_rst_n),
+        .post_in_valid       (core_post_in_valid),
+        .post_in_ready       (post_in_ready),
+        .post_in_acc         (core_post_in_acc),
+        .post_in_bias        (core_post_in_bias),
+        .wb_start_valid      (core_wb_start_valid),
+        .wb_start_ready      (write_start_ready),
+        .wb_start_addr       (core_wb_start_addr),
+        .wb_start_bytes      (core_wb_start_bytes),
+        .wb_done             (write_done),
+        .wb_error            (write_error),
+        .M_AXI_ARADDR        (core_araddr),
+        .M_AXI_ARLEN         (core_arlen),
+        .M_AXI_ARVALID       (core_arvalid),
+        .M_AXI_ARREADY       (v2_active ? M_AXI_ARREADY : 1'b0),
+        .M_AXI_RID           (M_AXI_RID),
+        .M_AXI_RDATA         (M_AXI_RDATA),
+        .M_AXI_RRESP         (M_AXI_RRESP),
+        .M_AXI_RLAST         (M_AXI_RLAST),
+        .M_AXI_RVALID        (v2_active ? M_AXI_RVALID : 1'b0),
+        .M_AXI_RREADY        (core_rready)
+    );
+
     npu_quantized_postprocess postprocess (
-        .clk(clk), .rst_n(rst_n && state == WRITE_STREAM),
-        .in_valid(state == WRITE_STREAM && write_index < write_count),
-        .in_ready(post_in_ready), .in_accumulator(sums[write_index[1:0]]),
-        .in_bias(output_bias[write_index[1:0]]),
+        .clk(clk),
+        .rst_n(rst_n && (v2_active ? core_post_rst_n : (state == WRITE_STREAM))),
+        .in_valid(v2_active ? core_post_in_valid : (state == WRITE_STREAM && write_index < write_count)),
+        .in_ready(post_in_ready),
+        .in_accumulator(v2_active ? core_post_in_acc : sums[write_index[1:0]]),
+        .in_bias(v2_active ? core_post_in_bias : output_bias[write_index[1:0]]),
         .in_multiplier(output_multiplier), .in_shift(output_params[5:0]),
         .in_output_offset(output_params[15:8]),
         .in_activation_min(output_params[23:16]),
@@ -111,9 +201,11 @@ module NPU (
 
     npu_axi_writeback writeback (
         .clk(clk), .rst_n(rst_n),
-        .start_valid(state == WRITE_START), .start_ready(write_start_ready),
-        .start_addr(write_addr), .start_bytes({29'd0, write_count}),
-        .in_valid(post_valid && state == WRITE_STREAM),
+        .start_valid(v2_active ? core_wb_start_valid : (state == WRITE_START)),
+        .start_ready(write_start_ready),
+        .start_addr(v2_active ? core_wb_start_addr : write_addr),
+        .start_bytes(v2_active ? core_wb_start_bytes : {29'd0, write_count}),
+        .in_valid(post_valid && (v2_active ? core_post_rst_n : (state == WRITE_STREAM))),
         .in_ready(post_ready), .in_data(post_data),
         .done(write_done), .error(write_error),
         .M_AXI_AWADDR(write_awaddr), .M_AXI_AWLEN(M_AXI_AWLEN),
@@ -126,7 +218,7 @@ module NPU (
     );
 
     wire [10:0] remaining = words - load_index;
-    wire [10:0] to_boundary = 11'd1024 - {1'b0, M_AXI_ARADDR[11:2]};
+    wire [10:0] to_boundary = 11'd1024 - {1'b0, v1_araddr[11:2]};
     wire [10:0] limited = remaining < to_boundary ? remaining : to_boundary;
     wire [8:0] burst_words = limited > 11'd256 ? 9'd256 : limited[8:0];
     wire accepted = state == READ && M_AXI_RVALID;
@@ -138,7 +230,7 @@ module NPU (
     assign M_AXI_AWPROT = 3'b000;
     assign M_AXI_AWQOS = 4'd0;
     assign M_AXI_AWUSER = 16'd0;
-    assign M_AXI_ARLEN = burst_left[7:0] - 8'd1;
+    assign M_AXI_ARLEN = v2_active ? core_arlen : (burst_left[7:0] - 8'd1);
     assign M_AXI_ARSIZE = 3'b010;
     assign M_AXI_ARBURST = 2'b01;
     assign M_AXI_ARLOCK = 1'b0;
@@ -146,7 +238,7 @@ module NPU (
     assign M_AXI_ARPROT = 3'b000;
     assign M_AXI_ARQOS = 4'd0;
     assign M_AXI_ARUSER = 16'd0;
-    assign M_AXI_RREADY = state == READ || state == DRAIN;
+    assign M_AXI_RREADY = v2_active ? core_rready : (state == READ || state == DRAIN);
 
     always @* begin
         M_AXI_AWADDR = write_awaddr;
@@ -154,7 +246,8 @@ module NPU (
         M_AXI_WDATA = write_wdata;
         M_AXI_WLAST = write_wlast;
         M_AXI_WVALID = write_wvalid;
-        M_AXI_ARVALID = state == ADDRESS;
+        M_AXI_ARADDR = v2_active ? core_araddr : v1_araddr;
+        M_AXI_ARVALID = v2_active ? core_arvalid : (state == ADDRESS);
     end
 
     always @(posedge clk) begin
@@ -208,8 +301,25 @@ module NPU (
         if (!rst_n) begin
             state <= IDLE;
             NPU_done <= 0;
+            core_start <= 0;
             NPU_out <= 0;
-            M_AXI_ARADDR <= 0;
+            v1_araddr <= 0;
+            cfg_M <= 0;
+            cfg_N <= 0;
+            cfg_K <= 0;
+            cfg_flags <= 0;
+            cfg_a_off <= 0;
+            cfg_b_off <= 0;
+            cfg_addr_A <= 0;
+            cfg_addr_B <= 0;
+            cfg_addr_C <= 0;
+            cfg_addr_bias <= 0;
+            cfg_stride_A <= 0;
+            cfg_stride_C <= 0;
+            dim_valid <= 0;
+            last_mode_v2 <= 0;
+            core_start <= 0;
+            core_mode <= 0;
             words <= 0;
             tail <= 0;
             a_offset <= 0;
@@ -236,6 +346,7 @@ module NPU (
                 output_bias[bias_bank] <= 0;
         end else begin
             NPU_done <= 0;
+            core_start <= 0;
             read_valid <= issuing;
             product_valid <= read_valid;
             reduce_valid <= product_valid;
@@ -269,7 +380,7 @@ module NPU (
                                     (funct7_i == 18 && rs2_i > 3))
                                     NPU_out <= 1;
                                 else begin
-                                    M_AXI_ARADDR <= rs1_i;
+                                    v1_araddr <= rs1_i;
                                     load_bank <= rs2_i[1:0];
                                     load_b <= funct7_i == 18;
                                     load_index <= 0;
@@ -283,12 +394,18 @@ module NPU (
                                     NPU_out <= 1;
                                 else begin
                                     last_bank <= rs1_i[1:0];
+                                    last_mode_v2 <= 0;
                                     issue_index <= 0;
                                     result_valid <= 0;
                                     state <= MAC;
                                 end
                             end
-                            20: NPU_out <= sums[rs1_i[1:0]];
+                            20: begin
+                                if (last_mode_v2)
+                                    state <= V2_READ_C20;
+                                else
+                                    NPU_out <= sums[rs1_i[1:0]];
+                            end
                             21: begin
                                 if (rs1_i[31] || $signed(rs2_i[7:0]) < -8'sd31 ||
                                     $signed(rs2_i[7:0]) > 8'sd30 ||
@@ -316,6 +433,58 @@ module NPU (
                                     state <= WRITE_START;
                                 end
                             end
+                            24: begin
+                                if (rs1_i[15:0] == 16'd0 || rs1_i[31:16] == 16'd0 ||
+                                    rs2_i[15:0] == 16'd0 || rs2_i[15:0] > 16'd8192 ||
+                                    (rs2_i[16] && rs1_i[31:16] > 16'd2048)) begin
+                                    dim_valid <= 0;
+                                    NPU_out <= 1;
+                                end else begin
+                                    cfg_M <= rs1_i[15:0];
+                                    cfg_N <= rs1_i[31:16];
+                                    cfg_K <= rs2_i[15:0];
+                                    cfg_flags <= rs2_i[31:16];
+                                    dim_valid <= 1;
+                                end
+                            end
+                            25: begin
+                                cfg_a_off <= rs1_i[8:0];
+                                cfg_b_off <= rs1_i[17:9];
+                            end
+                            27: begin
+                                cfg_addr_A <= rs1_i;
+                                cfg_addr_B <= rs2_i;
+                            end
+                            28: begin
+                                cfg_addr_C <= rs1_i;
+                                cfg_addr_bias <= rs2_i;
+                            end
+                            29: begin
+                                cfg_stride_A <= rs1_i;
+                                cfg_stride_C <= rs2_i;
+                            end
+                            30: begin
+                                if (!dim_valid || rs1_i > 32'd2 ||
+                                    (rs1_i != 32'd1 && cfg_flags[1] && cfg_flags[5] &&
+                                     !quant_valid)) begin
+                                    NPU_out <= 1;
+                                end else begin
+                                    core_start <= 1;
+                                    core_mode <= rs1_i[1:0];
+                                    last_mode_v2 <= 1;
+                                    state <= V2_RUN;
+                                end
+                            end
+                            31: begin
+                                case (rs1_i)
+                                    32'd0: NPU_out <= stat_dma_cycles;
+                                    32'd1: NPU_out <= stat_mac_cycles;
+                                    32'd2: NPU_out <= stat_wb_cycles;
+                                    32'd3: NPU_out <= stat_overlap_cycles;
+                                    32'd4: NPU_out <= stat_total_cycles;
+                                    default: NPU_out <= 32'd0;
+                                endcase
+                            end
                             default: NPU_out <= 1;
                         endcase
                     end else NPU_out <= 1;
@@ -329,7 +498,7 @@ module NPU (
                     if (M_AXI_RRESP != 0 || M_AXI_RID != 0) read_error <= 1;
                     load_index <= load_index + 11'd1;
                     burst_left <= burst_left - 9'd1;
-                    M_AXI_ARADDR <= M_AXI_ARADDR + 32'd4;
+                    v1_araddr <= v1_araddr + 32'd4;
                     if (M_AXI_RLAST) begin
                         if (burst_left != 1 || read_error ||
                             M_AXI_RRESP != 0 || M_AXI_RID != 0) begin
@@ -357,6 +526,14 @@ module NPU (
                         NPU_out <= {31'd0, write_error};
                         state <= REPLY;
                     end
+                end
+                V2_RUN: if (core_done) begin
+                    NPU_out <= {31'd0, core_error};
+                    state <= REPLY;
+                end
+                V2_READ_C20: begin
+                    NPU_out <= core_dbg_rd_data;
+                    state <= REPLY;
                 end
                 REPLY: begin
                     NPU_done <= 1;
