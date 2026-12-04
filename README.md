@@ -172,6 +172,18 @@ The planned hardware post-processing and AXI writeback modules extend the
 accelerator and preserve the original CFU result retrieval path for debugging
 and regression testing.
 
+#### Prior Contributions
+
+314264019 (Member 3) first submitted the accelerator baseline to the team
+repository. It included the SIMD MAC and INT32 accumulation, CFU command
+`20` result retrieval, AXI burst read DMA, INT8 FullyConnected and BatchMatMul
+overlays, and their shared NPU driver.
+
+Member 3 also implemented and validated the AXI burst read scheduling
+experiment, which passed all five public cases on the Arty A7, and the
+CPU kernel experiments for Add, Transpose, and Mean, which passed
+element-wise regression tests and the board's public case 0 golden check.
+
 ### Hardware/Software Interface Coordination
 
 All members jointly define and freeze the CFU command interface, accumulator
