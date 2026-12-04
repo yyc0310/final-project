@@ -5,6 +5,7 @@
 #include <cassert>
 #include <cstdint>
 #include <cstdio>
+#include <cstring>
 #include <random>
 #include <vector>
 
@@ -14,10 +15,10 @@ class Bench {
  public:
   static constexpr uint32_t kBase = 0x60000000;
   VNPU npu;
-  std::vector<uint8_t> memory = std::vector<uint8_t>(65536);
+  std::vector<uint8_t> memory;
   std::mt19937 random{125};
 
-  Bench() {
+  Bench(size_t mem_bytes = 65536) : memory(mem_bytes) {
     npu.rst_n = 0;
     Tick();
     Tick();
@@ -25,7 +26,7 @@ class Bench {
     Tick();
   }
 
-  uint32_t Command(unsigned op, uint32_t a, uint32_t b) {
+  uint32_t Command(unsigned op, uint32_t a, uint32_t b, int timeout = 20000) {
     npu.funct3_i = 0;
     npu.funct7_i = op;
     npu.rs1_i = a;
@@ -33,7 +34,7 @@ class Bench {
     npu.NPU_start = 1;
     Tick();
     npu.NPU_start = 0;
-    for (int i = 0; i < 20000; ++i) {
+    for (int i = 0; i < timeout; ++i) {
       Tick();
       if (npu.NPU_done) return npu.NPU_out;
     }
@@ -133,6 +134,321 @@ class Bench {
     }
   }
 };
+
+constexpr uint32_t PackFlags(bool has_bias, bool wb_en, bool skip_cbo_b,
+                             bool reuse_a, bool k_accum_init,
+                             bool k_accum_last) {
+  return (uint32_t(has_bias) << 0) | (uint32_t(wb_en) << 1) |
+         (uint32_t(skip_cbo_b) << 2) | (uint32_t(reuse_a) << 3) |
+         (uint32_t(k_accum_init) << 4) | (uint32_t(k_accum_last) << 5);
+}
+
+constexpr uint32_t PackQuantParams(int shift, int offset, int act_min, int act_max) {
+  return uint32_t(uint8_t(shift)) | (uint32_t(uint8_t(offset)) << 8) |
+         (uint32_t(uint8_t(act_min)) << 16) |
+         (uint32_t(uint8_t(act_max)) << 24);
+}
+
+void CheckV2RawDebugAndModes() {
+  Bench bench(4u * 1024u * 1024u);
+  bench.allow_writes = true;
+
+  // 1. Test mode=1 (Load A) + mode=2 (Reuse A) + cmd 39 debug readout (K=125)
+  {
+    constexpr uint32_t M = 10, N = 12, K = 125;
+    constexpr uint32_t kA = 0x1003, kB1 = 0x4001, kB2 = 0x8002;
+    std::vector<int8_t> a_host(M * K);
+    std::vector<int8_t> b1_host(N * K);
+    std::vector<int8_t> b2_host(N * K);
+    for (uint32_t i = 0; i < M * K; ++i) {
+      a_host[i] = static_cast<int8_t>(int(bench.random() % 256) - 128);
+      bench.memory[kA + i] = static_cast<uint8_t>(a_host[i]);
+    }
+    for (uint32_t i = 0; i < N * K; ++i) {
+      b1_host[i] = static_cast<int8_t>(int(bench.random() % 256) - 128);
+      b2_host[i] = static_cast<int8_t>(int(bench.random() % 256) - 128);
+      bench.memory[kB1 + i] = static_cast<uint8_t>(b1_host[i]);
+      bench.memory[kB2 + i] = static_cast<uint8_t>(b2_host[i]);
+    }
+    const int a_off = 128, b_off = -128;
+    const uint32_t off_packed =
+        (uint32_t(a_off) & 511u) | ((uint32_t(b_off) & 511u) << 9);
+    const uint32_t flags = PackFlags(false, false, false, false, true, false);
+    assert(bench.Command(32, M | (N << 16), K | (flags << 16)) == 0);
+    assert(bench.Command(33, off_packed, 0) == 0);
+    assert(bench.Command(34, Bench::kBase + kA, Bench::kBase + kB1) == 0);
+    assert(bench.Command(35, Bench::kBase + 0x20000, 0) == 0);
+    assert(bench.Command(36, 0, 0) == 0);
+    assert(bench.Command(37, 1, 0, 200000) == 0);
+    // Clobber A in DDR so mode=2 can only succeed by reusing on-chip A-Buffer
+    std::fill(bench.memory.begin() + kA, bench.memory.begin() + kA + M * K, 0x5A);
+
+    assert(bench.Command(37, 2, 0, 200000) == 0);
+    for (uint32_t m = 0; m < M; ++m) {
+      for (uint32_t n = 0; n < N; ++n) {
+        int32_t ref = 0;
+        for (uint32_t k = 0; k < K; ++k) {
+          ref += (int32_t(a_host[m * K + k]) + a_off) *
+                 (int32_t(b1_host[n * K + k]) + b_off);
+        }
+        assert(bench.Command(39, m, n) == uint32_t(ref));
+      }
+    }
+
+    assert(bench.Command(34, Bench::kBase + kA, Bench::kBase + kB2) == 0);
+    assert(bench.Command(37, 2, 0, 200000) == 0);
+    for (uint32_t m = 0; m < M; ++m) {
+      for (uint32_t n = 0; n < N; ++n) {
+        int32_t ref = 0;
+        for (uint32_t k = 0; k < K; ++k) {
+          ref += (int32_t(a_host[m * K + k]) + a_off) *
+                 (int32_t(b2_host[n * K + k]) + b_off);
+        }
+        assert(bench.Command(39, m, n) == uint32_t(ref));
+      }
+    }
+  }
+
+  // 2. Test k_accum_init=0 / k_accum_last=0 manual multi-slice accumulation
+  {
+    constexpr uint32_t M = 12, N = 14, K1 = 300, K2 = 300;
+    constexpr uint32_t kA1 = 0x10000, kB1 = 0x20000, kA2 = 0x30000, kB2 = 0x40000;
+    constexpr uint32_t kC = 0x50003, kBias = 0x60000;
+    for (uint32_t i = 0; i < M * K1; ++i) {
+      bench.memory[kA1 + i] = static_cast<uint8_t>(int(bench.random() % 17) - 8);
+      bench.memory[kA2 + i] = static_cast<uint8_t>(int(bench.random() % 17) - 8);
+    }
+    for (uint32_t i = 0; i < N * K1; ++i) {
+      bench.memory[kB1 + i] = static_cast<uint8_t>(int(bench.random() % 17) - 8);
+      bench.memory[kB2 + i] = static_cast<uint8_t>(int(bench.random() % 17) - 8);
+    }
+    std::vector<int32_t> bias(N);
+    for (uint32_t n = 0; n < N; ++n) {
+      bias[n] = int32_t(bench.random() % 1000) - 500;
+      uint32_t v = static_cast<uint32_t>(bias[n]);
+      for (int b = 0; b < 4; ++b) bench.memory[kBias + n * 4 + b] = (v >> (8 * b)) & 0xFFu;
+    }
+    constexpr int32_t kMult = 1 << 29;
+    constexpr int kShift = -3, kOutOff = 7, kMin = -100, kMax = 110;
+    assert(bench.Command(21, kMult, PackQuantParams(kShift, kOutOff, kMin, kMax)) == 0);
+    assert(bench.Command(33, 0, 0) == 0);
+    assert(bench.Command(36, 0, 0) == 0);
+
+    // Slice 1: k_accum_init=1, k_accum_last=0, wb_en=1 (holds in C_acc_buf)
+    uint32_t f1 = PackFlags(true, true, false, false, true, false);
+    assert(bench.Command(32, M | (N << 16), K1 | (f1 << 16)) == 0);
+    assert(bench.Command(34, Bench::kBase + kA1, Bench::kBase + kB1) == 0);
+    assert(bench.Command(35, Bench::kBase + kC, Bench::kBase + kBias) == 0);
+    assert(bench.Command(37, 0, 0, 200000) == 0);
+
+    // Slice 2: k_accum_init=0, k_accum_last=1, wb_en=1 (accumulates and writes back)
+    uint32_t f2 = PackFlags(true, true, false, false, false, true);
+    assert(bench.Command(32, M | (N << 16), K2 | (f2 << 16)) == 0);
+    assert(bench.Command(34, Bench::kBase + kA2, Bench::kBase + kB2) == 0);
+    assert(bench.Command(37, 0, 0, 200000) == 0);
+
+    for (uint32_t m = 0; m < M; ++m) {
+      for (uint32_t n = 0; n < N; ++n) {
+        int32_t acc = 0;
+        for (uint32_t k = 0; k < K1; ++k) {
+          acc += int8_t(bench.memory[kA1 + m * K1 + k]) *
+                 int8_t(bench.memory[kB1 + n * K1 + k]) +
+                 int8_t(bench.memory[kA2 + m * K2 + k]) *
+                 int8_t(bench.memory[kB2 + n * K2 + k]);
+        }
+        int32_t q = tflite::MultiplyByQuantizedMultiplier(
+            acc + bias[n], kMult, kShift) + kOutOff;
+        int8_t exp = static_cast<int8_t>(std::max(kMin, std::min(kMax, q)));
+        assert(int8_t(bench.memory[kC + m * N + n]) == exp);
+      }
+    }
+  }
+  std::puts("PASS v2 raw debug cmd39, mode=1/2 reuse A, and k_accum_init/last");
+}
+
+struct V2BertShape {
+  const char* name;
+  uint32_t M, N, K;
+  uint32_t a_off_addr, b_off_addr, c_off_addr, bias_off_addr;
+  uint32_t stride_A, stride_C;
+  int a_offset, b_offset;
+  bool has_bias;
+  bool expect_overlap;
+};
+
+void CheckV2EndToEndBertShapes() {
+  Bench bench(4u * 1024u * 1024u);
+  bench.allow_writes = true;
+
+  const V2BertShape shapes[] = {
+      {"CLS_M1_N2",     1,   2,   512,  0x04001, 0x010003, 0x200003, 0x00101, 0,   0,  128, -127, true,  false},
+      {"M1_K125",       1, 125,    64,  0x04002, 0x010001, 0x200001, 0x00202, 0, 128,  -17,   42, true,  true},
+      {"BMM_QK",      125, 125,    64,  0x04003, 0x010002, 0x200002, 0x00303, 0, 128,  -33,   21, false, true},
+      {"BMM_AV_K125", 125,  64,   125,  0x04001, 0x010001, 0x200003, 0x00400, 128, 0,   64,  -55, false, true},
+      {"BERT_512",    125, 512,   512,  0x04001, 0x050003, 0x200001, 0x00501, 0,   0,  -45,   77, true,  true},
+      {"BERT_FFN_IN", 125, 2048,  512,  0x04002, 0x050001, 0x200002, 0x00602, 0,   0,   12,  -33, true,  true},
+      {"BERT_FFN_OUT",125, 512,  2048,  0x04003, 0x080003, 0x200003, 0x00703, 0,   0,  -99,  105, true,  true},
+  };
+
+  for (const auto& sc : shapes) {
+    const uint32_t eff_stride_A = sc.stride_A ? sc.stride_A : sc.K;
+    const uint32_t eff_stride_C = sc.stride_C ? sc.stride_C : sc.N;
+    std::vector<int8_t> a_host(size_t(sc.M) * sc.K);
+    std::vector<int8_t> b_host(size_t(sc.N) * sc.K);
+    std::vector<int32_t> bias_host(sc.N, 0);
+
+    for (size_t i = 0; i < a_host.size(); ++i) {
+      a_host[i] = static_cast<int8_t>(int(bench.random() % 256) - 128);
+    }
+    for (size_t i = 0; i < b_host.size(); ++i) {
+      b_host[i] = static_cast<int8_t>(int(bench.random() % 256) - 128);
+    }
+    for (uint32_t n = 0; n < sc.N; ++n) {
+      bias_host[n] = sc.has_bias ? static_cast<int32_t>(int(bench.random() % 40001) - 20000) : 0;
+    }
+
+    for (uint32_t m = 0; m < sc.M; ++m) {
+      for (uint32_t k = 0; k < sc.K; ++k) {
+        bench.memory[sc.a_off_addr + m * eff_stride_A + k] =
+            static_cast<uint8_t>(a_host[size_t(m) * sc.K + k]);
+      }
+    }
+    for (uint32_t n = 0; n < sc.N; ++n) {
+      for (uint32_t k = 0; k < sc.K; ++k) {
+        bench.memory[sc.b_off_addr + n * sc.K + k] =
+            static_cast<uint8_t>(b_host[size_t(n) * sc.K + k]);
+      }
+    }
+    if (sc.has_bias) {
+      for (uint32_t n = 0; n < sc.N; ++n) {
+        uint32_t v = static_cast<uint32_t>(bias_host[n]);
+        for (int b = 0; b < 4; ++b) {
+          bench.memory[sc.bias_off_addr + n * 4 + b] = (v >> (8 * b)) & 0xFFu;
+        }
+      }
+    }
+
+    // Fill output guard region with deterministic sentinel pattern
+    const size_t c_span = size_t(sc.M) * eff_stride_C;
+    for (size_t p = sc.c_off_addr - 16; p < sc.c_off_addr + c_span + 16; ++p) {
+      bench.memory[p] = static_cast<uint8_t>((p * 37u + 11u) & 0xFFu);
+    }
+    std::vector<uint8_t> guard_ref(bench.memory.begin() + sc.c_off_addr - 16,
+                                   bench.memory.begin() + sc.c_off_addr + c_span + 16);
+
+    constexpr int32_t kMult = 1357924680;
+    constexpr int kShift = -11, kOutOff = -3, kMin = -119, kMax = 121;
+    assert(bench.Command(21, kMult, PackQuantParams(kShift, kOutOff, kMin, kMax)) == 0);
+    const uint32_t flags = PackFlags(sc.has_bias, true, false, false, true, true);
+    assert(bench.Command(32, sc.M | (sc.N << 16), sc.K | (flags << 16)) == 0);
+    const uint32_t off_packed =
+        (uint32_t(sc.a_offset) & 511u) | ((uint32_t(sc.b_offset) & 511u) << 9);
+    assert(bench.Command(33, off_packed, 0) == 0);
+    assert(bench.Command(34, Bench::kBase + sc.a_off_addr, Bench::kBase + sc.b_off_addr) == 0);
+    assert(bench.Command(35, Bench::kBase + sc.c_off_addr,
+                         sc.has_bias ? (Bench::kBase + sc.bias_off_addr) : 0) == 0);
+    assert(bench.Command(36, sc.stride_A, sc.stride_C) == 0);
+    assert(bench.Command(37, 0, 0, 5000000) == 0);
+
+    const uint32_t st_dma = bench.Command(38, 0, 0);
+    const uint32_t st_mac = bench.Command(38, 1, 0);
+    const uint32_t st_wb = bench.Command(38, 2, 0);
+    const uint32_t st_ovl = bench.Command(38, 3, 0);
+    const uint32_t st_tot = bench.Command(38, 4, 0);
+    if (sc.expect_overlap) {
+      assert(st_ovl > 0 && "Expected B-DMA and MAC overlap");
+    }
+
+    for (uint32_t m = 0; m < sc.M; ++m) {
+      for (uint32_t n = 0; n < sc.N; ++n) {
+        int32_t acc = 0;
+        for (uint32_t k = 0; k < sc.K; ++k) {
+          acc += (int32_t(a_host[size_t(m) * sc.K + k]) + sc.a_offset) *
+                 (int32_t(b_host[size_t(n) * sc.K + k]) + sc.b_offset);
+        }
+        int32_t q = tflite::MultiplyByQuantizedMultiplier(
+            acc + bias_host[n], kMult, kShift) + kOutOff;
+        guard_ref[16 + size_t(m) * eff_stride_C + n] =
+            static_cast<uint8_t>(int8_t(std::max(kMin, std::min(kMax, q))));
+      }
+    }
+    for (size_t i = 0; i < guard_ref.size(); ++i) {
+      assert(bench.memory[sc.c_off_addr - 16 + i] == guard_ref[i]);
+    }
+    std::printf("PASS NPU v2 %-14s (%ux%ux%u): total=%u dma=%u mac=%u wb=%u ovl=%u\n",
+                sc.name, sc.M, sc.N, sc.K, st_tot, st_dma, st_mac, st_wb, st_ovl);
+  }
+}
+
+void CheckV2ErrorsAndLegacyInterop() {
+  Bench bench(256u * 1024u);
+  bench.allow_writes = true;
+
+  // Invalid RUN_GEMM before CFG_DIM
+  assert(bench.Command(37, 0, 0) == 1);
+  // Invalid CFG_DIM cases
+  assert(bench.Command(32, 0 | (16 << 16), 64) == 1);
+  assert(bench.Command(32, 16 | (0 << 16), 64) == 1);
+  assert(bench.Command(32, 16 | (16 << 16), 0) == 1);
+  assert(bench.Command(32, 16 | (16 << 16), 8193) == 1);
+  assert(bench.Command(32, 16 | (2049 << 16), 64 | (PackFlags(true, false, false, false, true, true) << 16)) == 1);
+
+  // Valid dim with wb_en=1, k_accum_last=1, but invalid quant -> RUN_GEMM fails
+  const uint32_t flags_wb = PackFlags(false, true, false, false, true, true);
+  assert(bench.Command(32, 4 | (4 << 16), 16 | (flags_wb << 16)) == 0);
+  assert(bench.Command(37, 0, 0) == 1);
+  // Invalid mode
+  assert(bench.Command(21, 1 << 30, PackQuantParams(0, 0, -128, 127)) == 0);
+  assert(bench.Command(37, 3, 0) == 1);
+
+  // Populate clean 4x4x16 test data
+  constexpr uint32_t kA = 0x1001, kB = 0x2002, kC = 0x3003;
+  for (uint32_t i = 0; i < 4 * 16; ++i) {
+    bench.memory[kA + i] = static_cast<uint8_t>((i % 7) - 3);
+    bench.memory[kB + i] = static_cast<uint8_t>((i % 5) - 2);
+  }
+  assert(bench.Command(33, 0, 0) == 0);
+  assert(bench.Command(34, Bench::kBase + kA, Bench::kBase + kB) == 0);
+  assert(bench.Command(35, Bench::kBase + kC, 0) == 0);
+  assert(bench.Command(36, 0, 0) == 0);
+
+  // Read faults & recovery
+  for (auto fault : {Bench::ReadError, Bench::EarlyLast, Bench::LateLast}) {
+    bench.fault = fault;
+    assert(bench.Command(37, 0, 0, 200000) == 1);
+  }
+  bench.fault = Bench::None;
+
+  // Write BRESP error & recovery
+  bench.fail_write = true;
+  assert(bench.Command(37, 0, 0, 200000) == 1);
+  bench.fail_write = false;
+  assert(bench.Command(37, 0, 0, 200000) == 0);
+  for (uint32_t m = 0; m < 4; ++m) {
+    for (uint32_t n = 0; n < 4; ++n) {
+      int32_t acc = 0;
+      for (uint32_t k = 0; k < 16; ++k) {
+        acc += int8_t(bench.memory[kA + m * 16 + k]) *
+               int8_t(bench.memory[kB + n * 16 + k]);
+      }
+      int32_t q = tflite::MultiplyByQuantizedMultiplier(acc, 1 << 30, 0);
+      assert(int8_t(bench.memory[kC + m * 4 + n]) ==
+             static_cast<int8_t>(std::max(-128, std::min(127, q))));
+    }
+  }
+
+  // Legacy v1 interoperability after v2 RUN_GEMM
+  assert(bench.Command(16, 16, 0) == 0);
+  assert(bench.Command(17, Bench::kBase + 0x1000, 0) == 0);
+  assert(bench.Command(18, Bench::kBase + 0x2000, 0) == 0);
+  assert(bench.Command(19, 0, 0) == 0);
+  int32_t legacy_ref = 0;
+  for (uint32_t k = 0; k < 16; ++k) {
+    legacy_ref += int8_t(bench.memory[0x1000 + k]) * int8_t(bench.memory[0x2000 + k]);
+  }
+  assert(bench.Command(20, 0, 0) == uint32_t(legacy_ref));
+  std::puts("PASS v2 error injection/recovery and legacy v1 interoperability");
+}
 
 void CheckOutputWrite() {
   Bench bench;
@@ -365,4 +681,8 @@ int main() {
   bench.fault = Bench::None;
   assert(bench.Command(17, Bench::kBase + kA, 0) == 0);
   std::printf("PASS 28 SIMD cases and AXI error recovery (%u bursts)\n", bench.bursts);
+
+  CheckV2RawDebugAndModes();
+  CheckV2ErrorsAndLegacyInterop();
+  CheckV2EndToEndBertShapes();
 }
