@@ -192,7 +192,37 @@ the standalone Vivado out-of-context run reported WNS +6.431 ns and
 WHS +0.084 ns. Both modules are wired into `NPU.v`, and `make test-rtl`
 compares bytes written through the top-level AXI ports with the TFLM
 reference, including a 4 KiB split and a failed response followed by a retry.
-The production TFLM driver still uses the CPU output path.
+The INT8 FullyConnected and BatchMatMul paths use hardware writeback by
+default. The driver prepares the output cache lines before DMA and invalidates
+them after the command completes. If a write response fails, the calling
+kernel recomputes the entire output slice with the CPU reference. The UART
+reports completed and failed writeback matrices per inference.
+
+For an A/B comparison on the same writeback-capable bitstream, build the
+two firmware variants in separate directories. Setting
+`BERT_USE_NPU_WRITEBACK=0` retains NPU MAC acceleration and uses the CPU
+for output post-processing and stores.
+
+```sh
+make -C Platform/sw -j4 all BUILD_DIR="$PWD/Platform/build/writeback-off" BERT_USE_NPU_WRITEBACK=0
+make -C Platform/sw -j4 all BUILD_DIR="$PWD/Platform/build/writeback-on" BERT_USE_NPU_WRITEBACK=1
+```
+
+An Arty A7-100T A/B test used the same 65 MHz writeback-capable bitstream,
+model, and five public inputs with profiling disabled (menu `t`). Both
+firmware variants passed all five golden cases. Each hardware-writeback
+inference completed 178 matrices with zero writeback fallbacks.
+
+| Public case | CPU output cycles | NPU writeback cycles |
+| --- | ---: | ---: |
+| 0 | 3,965,891,978 | 3,374,940,423 |
+| 1 | 3,966,176,908 | 3,375,428,959 |
+| 2 | 3,965,009,339 | 3,374,039,807 |
+| 3 | 3,964,986,991 | 3,372,614,187 |
+| 4 | 3,967,615,838 | 3,372,430,277 |
+| **Total** | **19,829,681,054** | **16,869,453,653** |
+
+The total fell from 305.072 s to 259.530 s, a 14.93% reduction.
 
 #### Prior Contributions
 

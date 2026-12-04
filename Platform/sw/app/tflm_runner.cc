@@ -4,6 +4,7 @@
 #include <stdio.h>
 #include <string.h>
 
+#include "bert_matmul.h"
 #include "model_data.h"
 #include "model_io.h"
 #include "perf.h"
@@ -133,6 +134,7 @@ void RunInference(bool one_sample, bool profile = false) {
     model_io_prepare_input(input_1, sample_index);
 
     printf("Running inference...\n");
+    bert_accel::WritebackCounters() = {};
     uint64_t start_cycles = perf_get_mcycle64();
     TfLiteStatus status = interpreter.Invoke();
     uint64_t cycles = perf_get_mcycle64() - start_cycles;
@@ -150,6 +152,9 @@ void RunInference(bool one_sample, bool profile = false) {
     printf("Output bytes: %u\n", (unsigned)output->bytes);
         
     model_io_verify_output(output, sample_index);
+    const auto writeback = bert_accel::WritebackCounters();
+    printf("NPU writeback matrices: %u complete, %u fallback\n",
+           writeback.completed, writeback.failed);
     print_duration(cycles);
   }
 

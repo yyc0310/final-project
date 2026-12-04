@@ -7,6 +7,7 @@
 
 #include "cbo.h"
 #include "cfu.h"
+#include "tensorflow/lite/kernels/internal/common.h"
 
 namespace bert_accel {
 
@@ -15,6 +16,16 @@ constexpr int kLanes = 4;
 constexpr uintptr_t kDdrStart = 0x60000000;
 constexpr uintptr_t kDdrEnd = 0x70000000;
 constexpr uintptr_t kCacheLine = 32;
+
+struct WritebackStats {
+  unsigned completed;
+  unsigned failed;
+};
+
+inline WritebackStats& WritebackCounters() {
+  static WritebackStats counters{};
+  return counters;
+}
 
 inline void Clean(const void* data, size_t bytes) {
   const uintptr_t address = reinterpret_cast<uintptr_t>(data);
@@ -40,11 +51,53 @@ inline const int8_t* DmaRow(const int8_t* row, int depth, bool direct,
   return scratch;
 }
 
+inline void Invalidate(const void* data, size_t bytes) {
+  const uintptr_t address = reinterpret_cast<uintptr_t>(data);
+  for (uintptr_t line = address & ~(kCacheLine - 1);
+       line < address + bytes; line += kCacheLine) {
+    cbo_invalidate(reinterpret_cast<const void*>(line));
+  }
+}
+
+inline bool ConfigureWriteback(const tflite::FullyConnectedParams& params,
+                               int8_t* output, size_t bytes) {
+#if BERT_USE_NPU_WRITEBACK && !TFLITE_SINGLE_ROUNDING
+#if !defined(BERT_NPU_HOST_TEST)
+  const uintptr_t address = reinterpret_cast<uintptr_t>(output);
+  if (address < kDdrStart || address >= kDdrEnd || bytes > kDdrEnd - address) {
+    return false;
+  }
+#endif
+  if (params.output_multiplier < 0 ||
+      params.output_shift < -31 || params.output_shift > 30 ||
+      params.output_offset < -128 || params.output_offset > 127 ||
+      params.quantized_activation_min < -128 ||
+      params.quantized_activation_max > 127 ||
+      params.quantized_activation_min > params.quantized_activation_max) {
+    return false;
+  }
+  const uint32_t packed = static_cast<uint8_t>(params.output_shift) |
+      (uint32_t(static_cast<uint8_t>(params.output_offset)) << 8) |
+      (uint32_t(static_cast<uint8_t>(params.quantized_activation_min)) << 16) |
+      (uint32_t(static_cast<uint8_t>(params.quantized_activation_max)) << 24);
+  if (cfu_op0_hw(21, params.output_multiplier, packed)) return false;
+  // Clean first to preserve dirty bytes outside the tensor on its edge lines.
+  Clean(output, bytes);
+  return true;
+#else
+  (void)params;
+  (void)output;
+  (void)bytes;
+  return false;
+#endif
+}
+
 // A and B contain contiguous vectors. Each B quartet stays in the NPU for
-// every row in A. The output callback is rerun by the caller on command error.
-template <class Store>
-bool TryMatrix(const int8_t* a, const int8_t* b, int a_rows, int b_rows,
-               int depth, int a_offset, int b_offset, Store store) {
+// every row in A, and its output values are contiguous in one output row.
+inline bool TryMatrix(const int8_t* a, const int8_t* b, int a_rows, int b_rows,
+                      int depth, int a_offset, int b_offset,
+                      const tflite::FullyConnectedParams& params,
+                      const int32_t* bias, int8_t* output) {
 #if BERT_USE_NPU && !defined(CFU_SOFTWARE_DEFINED) && \
     (defined(__riscv) || defined(BERT_NPU_HOST_TEST))
   if (depth < 4 || depth > kMaxDepth || a_rows <= 0 || b_rows <= 0 ||
@@ -55,32 +108,65 @@ bool TryMatrix(const int8_t* a, const int8_t* b, int a_rows, int b_rows,
                            ((static_cast<uint32_t>(b_offset) & 511) << 9);
   if (cfu_op0_hw(16, depth, offsets)) return false;
 
-  // Bare-metal TFLM invocation is single threaded. This staging buffer is used
-  // only for unaligned or short-tail vectors and owned exclusively by this call.
+  // Bare-metal TFLM invocation is single threaded. The staging buffer is used
+  // for unaligned or short-tail vectors and is owned exclusively by this call.
   alignas(kCacheLine) static int8_t scratch[kMaxDepth];
   const bool direct_a = Direct(a, a_rows, depth);
   const bool direct_b = Direct(b, b_rows, depth);
   if (direct_a) Clean(a, static_cast<size_t>(a_rows) * depth);
   if (direct_b) Clean(b, static_cast<size_t>(b_rows) * depth);
 
-  for (int first = 0; first < b_rows; first += kLanes) {
-    const int lanes = std::min(kLanes, b_rows - first);
-    for (int lane = 0; lane < lanes; ++lane) {
-      const auto* row = DmaRow(b + (first + lane) * depth, depth,
-                               direct_b, scratch);
-      if (cfu_op0_hw(18, row, lane)) return false;
-    }
-    for (int i = 0; i < a_rows; ++i) {
-      const auto* row = DmaRow(a + i * depth, depth, direct_a, scratch);
-      if (cfu_op0_hw(17, row, 0) || cfu_op0_hw(19, lanes - 1, 0)) {
-        return false;
+  const size_t output_bytes = static_cast<size_t>(a_rows) * b_rows;
+  const bool writeback = ConfigureWriteback(params, output, output_bytes);
+  const bool complete = [&]() {
+    if (writeback && !bias) {
+      for (int lane = 0; lane < kLanes; ++lane) {
+        if (cfu_op0_hw(22, lane, 0)) return false;
       }
+    }
+    for (int first = 0; first < b_rows; first += kLanes) {
+      const int lanes = std::min(kLanes, b_rows - first);
       for (int lane = 0; lane < lanes; ++lane) {
-        store(i, first + lane, static_cast<int32_t>(cfu_op0_hw(20, lane, 0)));
+        const auto* row = DmaRow(b + (first + lane) * depth, depth,
+                                 direct_b, scratch);
+        if (cfu_op0_hw(18, row, lane)) return false;
+        if (writeback && bias && cfu_op0_hw(22, lane, bias[first + lane])) {
+          return false;
+        }
+      }
+      for (int i = 0; i < a_rows; ++i) {
+        const auto* row = DmaRow(a + i * depth, depth, direct_a, scratch);
+        if (cfu_op0_hw(17, row, 0) || cfu_op0_hw(19, lanes - 1, 0)) {
+          return false;
+        }
+        auto* dst = output + static_cast<size_t>(i) * b_rows + first;
+        if (writeback) {
+          if (cfu_op0_hw(23, dst, lanes)) return false;
+        } else {
+          for (int lane = 0; lane < lanes; ++lane) {
+            int32_t value = static_cast<int32_t>(cfu_op0_hw(20, lane, 0));
+            if (bias) value += bias[first + lane];
+            value = tflite::MultiplyByQuantizedMultiplier(
+                value, params.output_multiplier, params.output_shift);
+            value += params.output_offset;
+            value = std::max(params.quantized_activation_min,
+                             std::min(params.quantized_activation_max, value));
+            dst[lane] = static_cast<int8_t>(value);
+          }
+        }
       }
     }
+    return true;
+  }();
+  // The caller recomputes the entire output on failure, including any bytes
+  // already written. Invalidate on both paths after possible DMA writes.
+  if (writeback) {
+    Invalidate(output, output_bytes);
+    auto& counters = WritebackCounters();
+    if (complete) ++counters.completed;
+    else ++counters.failed;
   }
-  return true;
+  return complete;
 #else
   (void)a;
   (void)b;
@@ -89,7 +175,9 @@ bool TryMatrix(const int8_t* a, const int8_t* b, int a_rows, int b_rows,
   (void)depth;
   (void)a_offset;
   (void)b_offset;
-  (void)store;
+  (void)params;
+  (void)bias;
+  (void)output;
   return false;
 #endif
 }

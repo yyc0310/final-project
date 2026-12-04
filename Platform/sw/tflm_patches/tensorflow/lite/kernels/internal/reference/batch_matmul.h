@@ -255,14 +255,7 @@ inline void BatchMatMul(const FullyConnectedParams& params,
                 reinterpret_cast<const int8_t*>(rhs_ptr2),
                 reinterpret_cast<const int8_t*>(lhs_ptr2), rhs_cols,
                 lhs_rows, accum_depth, input_offset, filter_offset,
-                [&](int j, int i, int32_t total) {
-                  int32_t scaled = MultiplyByQuantizedMultiplier(
-                      total, output_multiplier, output_shift);
-                  scaled += output_offset;
-                  scaled = std::max(scaled, output_activation_min);
-                  scaled = std::min(scaled, output_activation_max);
-                  out_ptr[lhs_rows * j + i] = static_cast<T>(scaled);
-                })) {
+                params, nullptr, reinterpret_cast<int8_t*>(out_ptr))) {
           continue;
         }
 

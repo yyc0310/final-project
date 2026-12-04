@@ -12,6 +12,7 @@
 #include "model_io.h"
 #include "public_testbench.h"
 #include "tensorflow/lite/kernels/internal/common.h"
+#include "tensorflow/lite/kernels/internal/reference/integer_ops/fully_connected.h"
 #include "tensorflow/lite/micro/micro_interpreter.h"
 #include "tensorflow/lite/schema/schema_generated.h"
 #include "tflm_ops.h"
@@ -28,6 +29,7 @@ unsigned active_banks;
 int32_t output_multiplier;
 int output_shift, output_offset, output_min, output_max;
 bool quant_valid;
+int fail_writeback_after = -1;
 uint64_t dots;
 alignas(16) uint8_t arena[8000000];
 
@@ -88,6 +90,12 @@ uint32_t software_cfu_raw(uint32_t funct3, uint32_t command, CfuWord x,
     case 23: {
       if (!quant_valid || y == 0 || y > active_banks) return 1;
       auto* output = reinterpret_cast<int8_t*>(x);
+      if (fail_writeback_after == 0) {
+        // Emulate a failed response after an observable partial write.
+        output[0] = 99;
+        return 1;
+      }
+      if (fail_writeback_after > 0) --fail_writeback_after;
       for (unsigned bank = 0; bank < y; ++bank) {
         const int32_t result = tflite::MultiplyByQuantizedMultiplier(
             sums[bank] + bias[bank], output_multiplier, output_shift) +
@@ -117,6 +125,26 @@ int main(int argc, char** argv) {
   assert(result[0] == 91 && result[1] == 11 && result[2] == 91);
   assert(software_cfu_raw(0, 20, 0, 0) == 20);
 
+  const int32_t input_dims[] = {2, 4}, filter_dims[] = {1, 4};
+  const int32_t output_dims[] = {2, 1};
+  const int8_t fc_input[] = {1, 2, 3, 4, -1, -2, -3, -4};
+  const int32_t fc_bias[] = {2};
+  int8_t fc_output[] = {91, 91};
+  tflite::FullyConnectedParams fc_params{};
+  fc_params.output_multiplier = 1 << 30;
+  fc_params.quantized_activation_min = -128;
+  fc_params.quantized_activation_max = 127;
+  fail_writeback_after = 1;
+  bert_accel::WritebackCounters() = {};
+  tflite::reference_integer_ops::FullyConnected(
+      fc_params, tflite::RuntimeShape(2, input_dims), fc_input,
+      tflite::RuntimeShape(2, filter_dims), rhs, tflite::RuntimeShape(1),
+      fc_bias, tflite::RuntimeShape(2, output_dims), fc_output);
+  assert(fail_writeback_after == 0);
+  assert(bert_accel::WritebackCounters().failed == 1);
+  assert(fc_output[0] == 11 && fc_output[1] == -9);
+  fail_writeback_after = -1;
+
   std::ifstream input(argv[1], std::ios::binary);
   const std::vector<uint8_t> bytes((std::istreambuf_iterator<char>(input)), {});
   if (bytes.empty()) return 2;
@@ -133,6 +161,7 @@ int main(int argc, char** argv) {
     model_io_prepare_input(interpreter.input(0), sample);
     model_io_prepare_input(interpreter.input(1), sample);
     const uint64_t before = dots;
+    bert_accel::WritebackCounters() = {};
     if (interpreter.Invoke() != kTfLiteOk) return 4;
     const auto* output = interpreter.output(0);
     if (output->type != kTfLiteFloat32 || output->bytes != 2 * sizeof(float)) return 5;
@@ -145,6 +174,10 @@ int main(int argc, char** argv) {
     std::printf("PASS public_test_%zu (%llu NPU dot products)\n", sample,
                 static_cast<unsigned long long>(dots - before));
     if (dots == before) return 6;
+    const auto writeback = bert_accel::WritebackCounters();
+    std::printf("NPU writeback matrices: %u complete, %u fallback\n",
+                writeback.completed, writeback.failed);
+    if (writeback.completed == 0 || writeback.failed != 0) return 7;
   }
   std::printf("PASS %zu/%zu public cases through host NPU command model\n", count, count);
 }

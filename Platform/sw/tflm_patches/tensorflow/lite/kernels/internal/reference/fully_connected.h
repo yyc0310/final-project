@@ -31,17 +31,9 @@ inline bool TryBertFullyConnectedInt8(
     const FullyConnectedParams& params, const int8_t* input,
     const int8_t* weights, const int32_t* bias, int batches, int channels,
     int depth, int8_t* output) {
-  return bert_accel::TryMatrix(
-      input, weights, batches, channels, depth, params.input_offset,
-      params.weights_offset, [&](int row, int channel, int32_t value) {
-        if (bias) value += bias[channel];
-        value = MultiplyByQuantizedMultiplier(
-            value, params.output_multiplier, params.output_shift);
-        value += params.output_offset;
-        value = std::max(value, params.quantized_activation_min);
-        value = std::min(value, params.quantized_activation_max);
-        output[row * channels + channel] = static_cast<int8_t>(value);
-      });
+  return bert_accel::TryMatrix(input, weights, batches, channels, depth,
+                               params.input_offset, params.weights_offset,
+                               params, bias, output);
 }
 
 
