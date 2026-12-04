@@ -232,6 +232,22 @@ inference completed 178 matrices with zero writeback fallbacks.
 
 The total fell from 305.072 s to 259.530 s, a 14.93% reduction.
 
+### AXI write address overlap on Arty A7
+
+The v0.2 bitstream and the address-overlap bitstream (`641ca68`) ran the
+same hardware-writeback firmware at 65 MHz on the same board. Three
+unprofiled runs of case 0 per bitstream all passed.
+
+| Bitstream | Case 0 median cycles | Case 0 min–max cycles | Five-case cycles | Five-case time |
+| --- | ---: | ---: | ---: | ---: |
+| v0.2 | 3,374,943,527 | 3,374,940,297–3,374,943,927 | 16,869,453,653 | 259.530 s |
+| Address overlap | 3,369,574,628 | 3,369,574,616–3,369,575,968 | 16,842,599,104 | 259.117 s |
+
+The five-case comparison uses the saved v0.2 run. The new run passed all
+five golden checks with 178 hardware-writeback matrices and zero fallbacks
+per case, saving 26,854,549 cycles (0.1592%). The complete 65 MHz design
+met post-route timing with WNS +0.240 ns and WHS +0.009 ns.
+
 #### Prior Contributions
 
 314264019 (Member 3) first submitted the accelerator baseline to the team
