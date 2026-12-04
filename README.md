@@ -172,6 +172,28 @@ The planned hardware post-processing and AXI writeback modules extend the
 accelerator and preserve the original CFU result retrieval path for debugging
 and regression testing.
 
+The standalone `npu_quantized_postprocess` RTL accepts an INT32 accumulator
+and bias and produces a clamped INT8 value. It implements TFLM's default
+double-rounding arithmetic. The inputs use a nonnegative multiplier, shifts
+from −31 to +30, ordered INT8 activation bounds, and bias-adjusted and
+left-shifted values that fit signed INT32. Supply zero bias for BatchMatMul.
+`make test-postprocess` passed 17,177 comparisons with TFLM and verified
+backpressure and reset. The standalone Vivado out-of-context run at 65 MHz
+reported WNS +2.260 ns and WHS +0.090 ns and used 399 LUTs, 158 flip-flops,
+and 4 DSPs.
+
+The standalone `npu_axi_writeback` RTL packs contiguous INT8 output bytes
+into 32-bit AXI writes. It buffers up to 16 beats per burst, splits at 4 KiB
+boundaries, and uses byte strobes for partial first and last words. It
+finishes after the last successful write response or reports an error on the
+first failed response. A failed command can leave bytes already written.
+`make test-writeback` passed 217 cases with an AXI memory model. At 65 MHz,
+the standalone Vivado out-of-context run reported WNS +6.431 ns and
+WHS +0.084 ns. Both modules are wired into `NPU.v`, and `make test-rtl`
+compares bytes written through the top-level AXI ports with the TFLM
+reference, including a 4 KiB split and a failed response followed by a retry.
+The production TFLM driver still uses the CPU output path.
+
 #### Prior Contributions
 
 314264019 (Member 3) first submitted the accelerator baseline to the team
@@ -190,9 +212,14 @@ All members jointly define and freeze the CFU command interface, accumulator
 layout, quantization parameters, output tensor layout, destination addresses,
 completion semantics, and cache synchronization protocol.
 
-The existing external AXI interface stays unchanged. Mirror new CFU commands
-in `tests/bert_public_host.cc` (`software_cfu_raw`) for parallel RTL and
-software regression testing.
+The course requires the external AXI interface to stay unchanged. Implement
+the writeback engine inside the NPU using the existing `M_AXI_AW*`,
+`M_AXI_W*`, and `M_AXI_B*` ports. Preserve the top-level AXI port names,
+directions, widths, and protocol. Verify address and data handshakes,
+`WSTRB` and `WLAST`, and the write response through those ports.
+
+Mirror new CFU commands in `tests/bert_public_host.cc` (`software_cfu_raw`)
+for parallel RTL and software regression testing.
 
 ### Second Technical Contribution: INT8 Softmax
 
@@ -208,11 +235,37 @@ The current baseline CFU commands use `funct3 = 0`:
 | 18, load B | Word-aligned DMA source address | B bank index, 0–3 | Status |
 | 19, compute | Active B bank count minus one | 0 | Status |
 | 20, read sum | B bank index, 0–3 | 0 | Signed INT32 accumulator |
+| 21, configure output (experimental) | Nonnegative quantized multiplier | Signed shift, output zero point, clamp minimum, clamp maximum in bytes 0–3 | Status |
+| 22, set output bias (experimental) | B bank index, 0–3 | Signed INT32 bias | Status |
+| 23, write output (experimental) | DDR destination byte address | Number of output bytes, 1–4 within the last dot's active bank count | Status after the final write response |
 
 Status 0 indicates success and status 1 indicates a rejected command or DMA
 failure. Load the active B banks first, then load each A row and compute its
 sums against those banks. DMA reads whole words and the final SIMD word masks
 elements beyond the configured depth.
+
+For experimental writeback, issue command 23 after a successful dot and
+output configuration. It writes banks starting at bank 0 in order.
+Bias registers persist between commands and start at zero on reset. Use a
+zero bias for BatchMatMul. Prepare input and destination cache lines before
+DMA and invalidate the destination after completion when reading it on the
+CPU. A failed write can leave a partially written destination. Command 20
+continues to expose the original accumulator.
+
+Build the standalone Arty A7 writeback smoke firmware with:
+
+```sh
+make -C Platform/sw all MODEL_FILE= MODEL_PROFILE= \
+  BUILD_DIR="$PWD/Platform/build/writeback-board-test" \
+  ALL_APP_CC_SRCS="$PWD/tests/npu_writeback_board.cc"
+```
+
+The firmware runs on boot and prints `NPU DDR WRITEBACK PASS` after checking
+the four output bytes, neighboring bytes, and raw CFU results.
+On the Arty A7-100T at 65 MHz, the CPU read back `1, 4, -10, 104` from DDR
+across a 4 KiB boundary and the smoke test passed. The integrated Vivado
+post-route build met timing with WNS +0.212 ns and WHS +0.009 ns. The NPU
+used 3,011 LUTs, 1,231 flip-flops, five RAMB36 blocks, and four DSPs.
 
 ### Final Integration
 

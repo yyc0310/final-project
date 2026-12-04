@@ -65,9 +65,10 @@ module NPU (
     output M_AXI_RREADY
 );
     // CUSTOM-0 funct3=0: 5 scalar add, 16 configure, 17 load A, 18 load B,
-    // 19 dot, 20 read sum. Offsets are packed as two signed 9-bit fields.
+    // 19 dot, 20 read sum, 21 configure output, 22 set bank bias, 23 write.
     localparam [3:0] IDLE = 0, REPLY = 1, BURST = 2, ADDRESS = 3,
-                     READ = 4, DRAIN = 5, MAC = 6;
+                     READ = 4, DRAIN = 5, MAC = 6,
+                     WRITE_START = 7, WRITE_STREAM = 8;
     reg [3:0] state;
     reg [10:0] words;
     reg [1:0] tail;
@@ -83,6 +84,46 @@ module NPU (
     reg [31:0] a_word;
     (* ram_style = "block" *) reg [31:0] a_mem [0:1023];
     wire [31:0] sums [0:3];
+    reg result_valid, quant_valid;
+    reg [31:0] output_multiplier, output_params;
+    reg [31:0] output_bias [0:3];
+    reg [31:0] write_addr;
+    reg [2:0] write_count, write_index;
+    integer bias_bank;
+
+    wire post_in_ready, post_valid, post_ready;
+    wire [7:0] post_data;
+    wire write_start_ready, write_done, write_error;
+    wire [31:0] write_awaddr, write_wdata;
+    wire write_awvalid, write_wvalid, write_wlast;
+
+    npu_quantized_postprocess postprocess (
+        .clk(clk), .rst_n(rst_n && state == WRITE_STREAM),
+        .in_valid(state == WRITE_STREAM && write_index < write_count),
+        .in_ready(post_in_ready), .in_accumulator(sums[write_index[1:0]]),
+        .in_bias(output_bias[write_index[1:0]]),
+        .in_multiplier(output_multiplier), .in_shift(output_params[5:0]),
+        .in_output_offset(output_params[15:8]),
+        .in_activation_min(output_params[23:16]),
+        .in_activation_max(output_params[31:24]),
+        .out_valid(post_valid), .out_ready(post_ready), .out_data(post_data)
+    );
+
+    npu_axi_writeback writeback (
+        .clk(clk), .rst_n(rst_n),
+        .start_valid(state == WRITE_START), .start_ready(write_start_ready),
+        .start_addr(write_addr), .start_bytes({29'd0, write_count}),
+        .in_valid(post_valid && state == WRITE_STREAM),
+        .in_ready(post_ready), .in_data(post_data),
+        .done(write_done), .error(write_error),
+        .M_AXI_AWADDR(write_awaddr), .M_AXI_AWLEN(M_AXI_AWLEN),
+        .M_AXI_AWSIZE(M_AXI_AWSIZE), .M_AXI_AWBURST(M_AXI_AWBURST),
+        .M_AXI_AWVALID(write_awvalid), .M_AXI_AWREADY(M_AXI_AWREADY),
+        .M_AXI_WDATA(write_wdata), .M_AXI_WSTRB(M_AXI_WSTRB),
+        .M_AXI_WLAST(write_wlast), .M_AXI_WVALID(write_wvalid),
+        .M_AXI_WREADY(M_AXI_WREADY), .M_AXI_BRESP(M_AXI_BRESP),
+        .M_AXI_BVALID(M_AXI_BVALID), .M_AXI_BREADY(M_AXI_BREADY)
+    );
 
     wire [10:0] remaining = words - load_index;
     wire [10:0] to_boundary = 11'd1024 - {1'b0, M_AXI_ARADDR[11:2]};
@@ -92,16 +133,11 @@ module NPU (
     wire issuing = state == MAC && issue_index < words;
     wire last_issue = issue_index + 11'd1 == words;
 
-    assign M_AXI_AWLEN = 8'd0;
-    assign M_AXI_AWSIZE = 3'b010;
-    assign M_AXI_AWBURST = 2'b01;
     assign M_AXI_AWLOCK = 1'b0;
     assign M_AXI_AWCACHE = 4'b0011;
     assign M_AXI_AWPROT = 3'b000;
     assign M_AXI_AWQOS = 4'd0;
     assign M_AXI_AWUSER = 16'd0;
-    assign M_AXI_WSTRB = 4'b1111;
-    assign M_AXI_BREADY = 1'b1;
     assign M_AXI_ARLEN = burst_left[7:0] - 8'd1;
     assign M_AXI_ARSIZE = 3'b010;
     assign M_AXI_ARBURST = 2'b01;
@@ -113,11 +149,11 @@ module NPU (
     assign M_AXI_RREADY = state == READ || state == DRAIN;
 
     always @* begin
-        M_AXI_AWADDR = 32'd0;
-        M_AXI_AWVALID = 1'b0;
-        M_AXI_WDATA = 32'd0;
-        M_AXI_WLAST = 1'b0;
-        M_AXI_WVALID = 1'b0;
+        M_AXI_AWADDR = write_awaddr;
+        M_AXI_AWVALID = write_awvalid;
+        M_AXI_WDATA = write_wdata;
+        M_AXI_WLAST = write_wlast;
+        M_AXI_WVALID = write_wvalid;
         M_AXI_ARVALID = state == ADDRESS;
     end
 
@@ -189,6 +225,15 @@ module NPU (
             product_valid <= 0;
             reduce_valid <= 0;
             read_mask <= 0;
+            result_valid <= 0;
+            quant_valid <= 0;
+            output_multiplier <= 0;
+            output_params <= 0;
+            write_addr <= 0;
+            write_count <= 0;
+            write_index <= 0;
+            for (bias_bank = 0; bias_bank < 4; bias_bank = bias_bank + 1)
+                output_bias[bias_bank] <= 0;
         end else begin
             NPU_done <= 0;
             read_valid <= issuing;
@@ -207,6 +252,7 @@ module NPU (
                         case (funct7_i)
                             5: NPU_out <= rs1_i + rs2_i + 32'd5;
                             16: begin
+                                result_valid <= 0;
                                 if (rs1_i == 0 || rs1_i > 4096) begin
                                     words <= 0;
                                     NPU_out <= 1;
@@ -228,6 +274,7 @@ module NPU (
                                     load_b <= funct7_i == 18;
                                     load_index <= 0;
                                     read_error <= 0;
+                                    result_valid <= 0;
                                     state <= BURST;
                                 end
                             end
@@ -237,10 +284,38 @@ module NPU (
                                 else begin
                                     last_bank <= rs1_i[1:0];
                                     issue_index <= 0;
+                                    result_valid <= 0;
                                     state <= MAC;
                                 end
                             end
                             20: NPU_out <= sums[rs1_i[1:0]];
+                            21: begin
+                                if (rs1_i[31] || $signed(rs2_i[7:0]) < -8'sd31 ||
+                                    $signed(rs2_i[7:0]) > 8'sd30 ||
+                                    $signed(rs2_i[23:16]) > $signed(rs2_i[31:24])) begin
+                                    quant_valid <= 0;
+                                    NPU_out <= 1;
+                                end else begin
+                                    output_multiplier <= rs1_i;
+                                    output_params <= rs2_i;
+                                    quant_valid <= 1;
+                                end
+                            end
+                            22: begin
+                                if (rs1_i > 3) NPU_out <= 1;
+                                else output_bias[rs1_i[1:0]] <= rs2_i;
+                            end
+                            23: begin
+                                if (!quant_valid || !result_valid || rs2_i == 0 ||
+                                    rs2_i > {30'd0, last_bank} + 32'd1)
+                                    NPU_out <= 1;
+                                else begin
+                                    write_addr <= rs1_i;
+                                    write_count <= rs2_i[2:0];
+                                    write_index <= 0;
+                                    state <= WRITE_START;
+                                end
+                            end
                             default: NPU_out <= 1;
                         endcase
                     end else NPU_out <= 1;
@@ -270,7 +345,19 @@ module NPU (
                 end
                 DRAIN: if (M_AXI_RVALID && M_AXI_RLAST) state <= REPLY;
                 MAC: if (!issuing && !read_valid && !product_valid &&
-                         !reduce_valid) state <= REPLY;
+                         !reduce_valid) begin
+                    result_valid <= 1;
+                    state <= REPLY;
+                end
+                WRITE_START: if (write_start_ready) state <= WRITE_STREAM;
+                WRITE_STREAM: begin
+                    if (post_in_ready && write_index < write_count)
+                        write_index <= write_index + 3'd1;
+                    if (write_done) begin
+                        NPU_out <= {31'd0, write_error};
+                        state <= REPLY;
+                    end
+                end
                 REPLY: begin
                     NPU_done <= 1;
                     state <= IDLE;

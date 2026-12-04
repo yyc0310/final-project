@@ -1,11 +1,11 @@
 .DEFAULT_GOAL := sw_build
 
 VERILATOR ?= verilator
-.PHONY: prog run sw_build test test-rtl test-host test-softmax test-uart
+.PHONY: prog run sw_build test test-rtl test-host test-softmax test-uart test-postprocess test-writeback
 prog run sw_build:
 	$(MAKE) -C Platform $@
 
-test: test-rtl test-host test-softmax test-uart
+test: test-rtl test-host test-softmax test-uart test-postprocess test-writeback
 
 test-rtl:
 	@mkdir -p "$(CURDIR)/Platform/build"
@@ -13,8 +13,11 @@ test-rtl:
 		build_dir=$$(mktemp -d "$(CURDIR)/Platform/build/npu_test.XXXXXX"); \
 		trap 'rm -rf "$$build_dir"' EXIT; \
 		$(VERILATOR) --cc --exe --build -j 2 -Wno-UNSIGNED \
+			-CFLAGS "-I$(CURDIR)/tflite-micro -I$(CURDIR)/tflite-micro/third_party/gemmlowp -UNDEBUG" \
 			--Mdir "$$build_dir" --top-module NPU \
-			Platform/hw/srcs/NPU.v "$(CURDIR)/tests/npu_matmul_test.cc"; \
+			Platform/hw/srcs/NPU.v Platform/hw/srcs/npu_axi_writeback.v \
+			Platform/hw/srcs/npu_quantized_postprocess.v \
+			"$(CURDIR)/tests/npu_matmul_test.cc"; \
 		"$$build_dir/VNPU"
 
 test-host:
@@ -35,3 +38,26 @@ test-softmax:
 
 test-uart:
 	python3 tests/test_compare_board_uart.py
+
+test-postprocess:
+	@mkdir -p "$(CURDIR)/Platform/build"
+	@set -e; \
+		build_dir=$$(mktemp -d "$(CURDIR)/Platform/build/postprocess_test.XXXXXX"); \
+		trap 'rm -rf "$$build_dir"' EXIT; \
+		$(VERILATOR) --cc --exe --build -j 2 \
+			-CFLAGS "-I$(CURDIR)/tflite-micro -I$(CURDIR)/tflite-micro/third_party/gemmlowp -UNDEBUG" \
+			--Mdir "$$build_dir" --top-module npu_quantized_postprocess \
+			Platform/hw/srcs/npu_quantized_postprocess.v \
+			"$(CURDIR)/tests/npu_postprocess_test.cc"; \
+		"$$build_dir/Vnpu_quantized_postprocess"
+
+test-writeback:
+	@mkdir -p "$(CURDIR)/Platform/build"
+	@set -e; \
+		build_dir=$$(mktemp -d "$(CURDIR)/Platform/build/writeback_test.XXXXXX"); \
+		trap 'rm -rf "$$build_dir"' EXIT; \
+		$(VERILATOR) --cc --exe --build -j 2 -CFLAGS "-UNDEBUG" \
+			--Mdir "$$build_dir" --top-module npu_axi_writeback \
+			Platform/hw/srcs/npu_axi_writeback.v \
+			"$(CURDIR)/tests/npu_writeback_test.cc"; \
+		"$$build_dir/Vnpu_axi_writeback"

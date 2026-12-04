@@ -1,11 +1,14 @@
 #include "VNPU.h"
 
+#include <algorithm>
 #include <array>
 #include <cassert>
 #include <cstdint>
 #include <cstdio>
 #include <random>
 #include <vector>
+
+#include "tensorflow/lite/kernels/internal/common.h"
 
 class Bench {
  public:
@@ -41,12 +44,26 @@ class Bench {
   enum Fault { None, ReadError, EarlyLast, LateLast };
   Fault fault = None;
   unsigned bursts = 0;
+  bool allow_writes = false;
+  bool fail_write = false;
+  unsigned write_responses = 0;
 
  private:
   unsigned address = 0, left = 0;
+  struct WriteBeat {
+    uint32_t data;
+    unsigned mask;
+  };
+  std::vector<WriteBeat> write_beats;
+  unsigned write_address = 0, expected_beats = 0, response_delay = 0;
+  bool write_last = false;
 
   void Tick() {
     npu.clk = 0;
+    npu.M_AXI_AWREADY = allow_writes && random() % 3 != 0;
+    npu.M_AXI_WREADY = allow_writes && random() % 3 != 0;
+    npu.M_AXI_BVALID = response_delay == 1;
+    npu.M_AXI_BRESP = fail_write ? 2 : 0;
     npu.M_AXI_ARREADY = !left && random() % 3 != 0;
     if (left && !npu.M_AXI_RVALID) {
       npu.M_AXI_RVALID = random() % 3 != 0;
@@ -63,7 +80,40 @@ class Bench {
     const bool last = npu.M_AXI_RLAST;
     const unsigned next_address = npu.M_AXI_ARADDR - kBase;
     const unsigned next_length = npu.M_AXI_ARLEN + 1u;
-    assert(!npu.M_AXI_AWVALID && !npu.M_AXI_WVALID);
+    assert(allow_writes || (!npu.M_AXI_AWVALID && !npu.M_AXI_WVALID));
+    if (npu.M_AXI_AWVALID && npu.M_AXI_AWREADY) {
+      assert(expected_beats == 0 && response_delay == 0);
+      write_address = npu.M_AXI_AWADDR - kBase;
+      expected_beats = npu.M_AXI_AWLEN + 1u;
+      assert(npu.M_AXI_AWSIZE == 2 && npu.M_AXI_AWBURST == 1);
+      assert((write_address & 4095u) + expected_beats * 4 <= 4096);
+    }
+    if (npu.M_AXI_WVALID && npu.M_AXI_WREADY) {
+      assert(!write_last && response_delay == 0);
+      write_beats.push_back({npu.M_AXI_WDATA, npu.M_AXI_WSTRB});
+      write_last = npu.M_AXI_WLAST;
+    }
+    if (npu.M_AXI_BVALID && npu.M_AXI_BREADY) {
+      response_delay = 0;
+      ++write_responses;
+    } else if (response_delay > 1) {
+      --response_delay;
+    }
+    if (expected_beats != 0 && write_last) {
+      assert(write_beats.size() == expected_beats);
+      for (unsigned word = 0; word < expected_beats; ++word) {
+        for (unsigned lane = 0; lane < 4; ++lane) {
+          if (write_beats[word].mask & (1u << lane)) {
+            memory.at(write_address + 4 * word + lane) =
+                write_beats[word].data >> (8 * lane);
+          }
+        }
+      }
+      write_beats.clear();
+      expected_beats = 0;
+      write_last = false;
+      response_delay = 4;
+    }
     npu.clk = 1;
     npu.eval();
     if (read) {
@@ -81,7 +131,64 @@ class Bench {
   }
 };
 
+void CheckOutputWrite() {
+  Bench bench;
+  constexpr unsigned kA = 0x2000, kOutput = 0x4fff;
+  constexpr int kDepth = 125, kShift = -2, kOffset = -5;
+  constexpr int kLower = -97, kUpper = 104;
+  constexpr int32_t kMultiplier = 1 << 30;
+  const std::array<int32_t, 4> biases{32, 0, -29, 6000};
+  std::array<int32_t, 4> sums{};
+  std::array<uint8_t, 4> expected{};
+  for (auto& byte : bench.memory) byte = bench.random();
+  for (int i = 0; i < kDepth; ++i) bench.memory[kA + i] = (i % 11) - 5;
+  assert(bench.Command(16, kDepth, 0) == 0);
+  assert(bench.Command(17, Bench::kBase + kA, 0) == 0);
+  for (unsigned bank = 0; bank < 4; ++bank) {
+    const unsigned addr = 0x3000 + 128 * bank;
+    for (int i = 0; i < kDepth; ++i) {
+      bench.memory[addr + i] = ((i + bank * 3) % 13) - 6;
+      sums[bank] += int8_t(bench.memory[kA + i]) * int8_t(bench.memory[addr + i]);
+    }
+    assert(bench.Command(18, Bench::kBase + addr, bank) == 0);
+    assert(bench.Command(22, bank, biases[bank]) == 0);
+    const int32_t quantized = tflite::MultiplyByQuantizedMultiplier(
+        sums[bank] + biases[bank], kMultiplier, kShift) + kOffset;
+    expected[bank] = std::max(kLower, std::min(kUpper, quantized));
+  }
+  const uint32_t params = uint8_t(kShift) | (uint32_t(uint8_t(kOffset)) << 8) |
+                          (uint32_t(uint8_t(kLower)) << 16) |
+                          (uint32_t(uint8_t(kUpper)) << 24);
+  assert(bench.Command(23, Bench::kBase + kOutput, 4) == 1);
+  assert(bench.Command(21, kMultiplier, params) == 0);
+  assert(bench.Command(23, Bench::kBase + kOutput, 4) == 1);
+  assert(bench.Command(19, 3, 0) == 0);
+  assert(bench.Command(23, Bench::kBase + kOutput, 5) == 1);
+  assert(bench.Command(22, 4, 0) == 1);
+
+  bench.allow_writes = true;
+  auto expected_memory = bench.memory;
+  bench.fail_write = true;
+  expected_memory[kOutput] = expected[0];
+  assert(bench.Command(23, Bench::kBase + kOutput, 4) == 1);
+  assert(bench.write_responses == 1 && bench.memory == expected_memory);
+
+  bench.fail_write = false;
+  std::copy(expected.begin(), expected.end(), expected_memory.begin() + kOutput);
+  assert(bench.Command(23, Bench::kBase + kOutput, 4) == 0);
+  assert(bench.write_responses == 3 && bench.memory == expected_memory);
+  for (unsigned bank = 0; bank < sums.size(); ++bank) {
+    assert(bench.Command(20, bank, 0) == uint32_t(sums[bank]));
+  }
+
+  assert(bench.Command(21, 0x80000000u, params) == 1);
+  assert(bench.Command(23, Bench::kBase + kOutput, 4) == 1);
+  assert(bench.write_responses == 3);
+  std::puts("PASS integrated SIMD-to-DDR quantized output, error and retry");
+}
+
 int main() {
+  CheckOutputWrite();
   Bench bench;
   static constexpr unsigned kA = 0xffc;
   const std::array<unsigned, 4> b_addr{0x21fc, 0x4000, 0x6ffc, 0x9100};
