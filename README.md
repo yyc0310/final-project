@@ -152,31 +152,40 @@ This check also runs as part of `make test` and requires only Python.
 
 The course SIMD + AXI burst benchmark is a separate grading comparison.
 
-## Three-person task assignment
+## Three-person Task Assignment
 
-This table on `main` is the current team assignment. Each member presents
-their assigned work.
+Each member presents their assigned work and provides corresponding implementation and evaluation evidence.
 
-| Owner | Focus | Scope | Acceptance evidence |
-| --- | --- | --- | --- |
-| 314554053 (Member 1) | Hardware acceleration | Owns the NPU microarchitecture and AXI burst DMA in `Platform/hw/srcs/NPU.v`, including the 2D MAC or systolic datapath, on-chip buffers, hardware post-processing and writeback, and timing closure. Evaluate cache coherence and clock tuning as needed. | Verilator (`make test-rtl`), non-negative Vivado post-route WNS and WHS, and resource utilization reports. |
-| 314551151 (Member 2) | Hardware/software co-design | Owns INT8 FullyConnected and BatchMatMul overlays, the shared driver in `Platform/sw/app/bert_matmul.h`, and firmware integration of the CFU interface. Optimize cache maintenance and data movement, including weight buffers and the `K = 125` attention path. | Host golden outputs (`make test-host`), kernel regression tests, and Arty A7 per-operator measurements (`c`). |
-| 314264019 (Member 3) | CPU kernel acceleration | Owns the INT8 Softmax, Add, Mul, Transpose, and Mean/Reduce optimization work, operator regression tests, and before-and-after performance profiling. | Compare optimized kernels with the reference element for element, verify all five public golden cases, and measure operator and end-to-end cycles under matched board conditions. |
+| Owner | Scope | Acceptance Evidence |
+| --- | --- | --- |
+| 314554053 (Member 1) | NPU computation microarchitecture, 2D MAC/Systolic engine, AXI burst read DMA, on-chip buffering, computation control FSM, hardware resource optimization, and system-level timing closure. | Verilator RTL tests (`make test-rtl`), MAC and DMA functional verification, Vivado post-route timing reports (WNS/WHS ≥ 0), and hardware resource utilization reports. |
+| 314551151 (Member 2) | INT8 FullyConnected and BatchMatMul overlays in `Platform/sw/tflm_patches`, shared NPU driver in `Platform/sw/app/bert_matmul.h`, CFU interface integration, tensor tiling, memory transfer and cache optimization, and selected non-MatMul CPU kernel optimizations. | Host golden tests (`make test-host`), operator regression tests, hardware/software integration tests, and per-operator profiling (`c`) on the Arty A7. |
+| 314264019 (Member 3) | **Primary focus: Quantized NPU Post-processing & AXI Writeback Architecture**, including bias addition where applicable, fixed-point requantization, rounding, output zero-point adjustment, activation clamping, INT8 saturation, output buffering, byte packing, AXI write-channel control, and writeback FSM. **Second technical contribution: INT8 Softmax optimization**, including operator regression testing and controlled end-to-end performance evaluation. | Standalone and integrated Verilator RTL tests, element-wise comparisons against TFLM reference arithmetic, AXI writeback verification, all five public golden cases, post-route timing verification, and before-and-after operator and end-to-end latency measurements on the Arty A7. |
 
-### Optimization roadmap
+### Existing Implementation
 
-- **314264019** completed INT8 Softmax lookup-table optimization with 366
-  element-wise comparisons and all five public cases passing on the host and
-  Arty A7. The contiguous INT8 ADD prototype is on `exp/int8-add-lut`.
-  The follow-up CPU work covers scalar and attention-mask ADD broadcast,
-  the INT8 `[0, 2, 1, 3]` transpose, 512-element Mean, and MUL.
-- **314551151** coordinates the NPU-facing kernels and driver, including
-  cache maintenance for weight buffers and staging for the `K = 125`
-  attention path. Coordinate any blocked transpose in `batch_matmul.cc`
-  with **314264019**.
-- **314554053 and 314551151** coordinate new `CUSTOM-0` commands and data
-  formats and mirror them in `tests/bert_public_host.cc` (`software_cfu_raw`)
-  to keep RTL and Host tests aligned.
+The existing NPU supports INT32 accumulation and CFU result retrieval through
+command `20`, as included in commit `6e01ac7`. The CPU currently performs
+output post-processing and INT8 tensor writeback.
+
+The planned hardware post-processing and AXI writeback modules extend the
+accelerator and preserve the original CFU result retrieval path for debugging
+and regression testing.
+
+### Hardware/Software Interface Coordination
+
+All members jointly define and freeze the CFU command interface, accumulator
+layout, quantization parameters, output tensor layout, destination addresses,
+completion semantics, and cache synchronization protocol.
+
+The existing external AXI interface stays unchanged. Mirror new CFU commands
+in `tests/bert_public_host.cc` (`software_cfu_raw`) for parallel RTL and
+software regression testing.
+
+### Second Technical Contribution: INT8 Softmax
+
+All 366 Softmax operator comparisons matched the reference element for
+element, and all five public golden cases passed on the host.
 
 The current baseline CFU commands use `funct3 = 0`:
 
@@ -192,6 +201,12 @@ Status 0 indicates success and status 1 indicates a rejected command or DMA
 failure. Load the active B banks first, then load each A row and compute its
 sums against those banks. DMA reads whole words and the final SIMD word masks
 elements beyond the configured depth.
+
+### Final Integration
+
+All members jointly verify FullyConnected and BatchMatMul acceleration, golden
+outputs, the clock frequency, non-negative post-route timing slack, and
+inference latency on the final integrated accelerator.
 
 The team runs `make test` before programming the integrated revision and
 records the commit alongside the board and Vivado results. Use menu `b` for
