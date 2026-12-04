@@ -154,37 +154,29 @@ The course SIMD + AXI burst benchmark is a separate grading comparison.
 
 ## Three-person task assignment
 
-Each member presents their assigned work.
+This table on `main` is the current team assignment. Each member presents
+their assigned work.
 
-| Owner | Scope | Acceptance evidence |
-| --- | --- | --- |
-| 314554053 (Member 1) | NPU microarchitecture and AXI burst DMA in `Platform/hw/srcs/NPU.v` (2D MAC/Systolic engine, on-chip buffering, hardware post-processing/writeback, optional HW cache coherence and clock tuning). | Verilator RTL tests (`make test-rtl`), Vivado post-route timing (WNS/WHS >= 0), and resource utilization reports. |
-| 314551151 (Member 2) | INT8 FullyConnected and BatchMatMul overlays in `Platform/sw/tflm_patches`, shared driver in `Platform/sw/app/bert_matmul.h`, and CPU-side optimization of remaining non-MatMul BERT operators. | Host golden outputs (`make test-host`), operator regression tests, and per-operator profiling (`c`) on the Arty A7. |
-| 314264019 (Member 3) | INT8 Softmax optimization, operator regression testing, and before-and-after performance measurement on the Arty A7. Owns the [Softmax overlay](Platform/sw/tflm_patches/tensorflow/lite/kernels/internal/reference/softmax.h) and its tests. | Compare operator outputs against the reference and verify all five public golden cases. Measure Softmax and end-to-end inference cycles before and after the optimization using the same board, bitstream, clock, and inputs. |
+| Owner | Focus | Scope | Acceptance evidence |
+| --- | --- | --- | --- |
+| 314554053 (Member 1) | Hardware acceleration | Owns the NPU microarchitecture and AXI burst DMA in `Platform/hw/srcs/NPU.v`, including the 2D MAC or systolic datapath, on-chip buffers, hardware post-processing and writeback, and timing closure. Evaluate cache coherence and clock tuning as needed. | Verilator (`make test-rtl`), non-negative Vivado post-route WNS and WHS, and resource utilization reports. |
+| 314551151 (Member 2) | Hardware/software co-design | Owns INT8 FullyConnected and BatchMatMul overlays, the shared driver in `Platform/sw/app/bert_matmul.h`, and firmware integration of the CFU interface. Optimize cache maintenance and data movement, including weight buffers and the `K = 125` attention path. | Host golden outputs (`make test-host`), kernel regression tests, and Arty A7 per-operator measurements (`c`). |
+| 314264019 (Member 3) | CPU kernel acceleration | Owns the INT8 Softmax, Add, Mul, Transpose, and Mean/Reduce optimization work, operator regression tests, and before-and-after performance profiling. | Compare optimized kernels with the reference element for element, verify all five public golden cases, and measure operator and end-to-end cycles under matched board conditions. |
 
-For Softmax, 366 operator comparisons matched the reference element for
-element, and all five public golden cases passed on the host.
+### Optimization roadmap
 
-### Optimization roadmap notes
-
-- **314551151 (Member 2) — high-impact SW targets**: After the Softmax optimization,
-  non-MatMul CPU operators still account for ~59% of case-0 cycles. Beyond updating
-  `bert_matmul.h` / `fully_connected.h` / `batch_matmul.h` for the upgraded NPU
-  (and removing redundant `cbo_clean` on read-only `.rodata` weights and repeated
-  `K = 125` `memcpy`/`cbo_clean` in `Attn x V`), high-ROI overlays under
-  `Platform/sw/tflm_patches` include:
-  - `integer_ops/add.h` (~20.7% of baseline): pre-scale inputs with 256-entry LUTs
-    (cutting 3 -> 1 64-bit muls), use a 256-byte LUT for scalar adds, and replace
-    `BroadcastBinaryFunction4DSlow` for `[1x8x125x125] + [1x1x1x125]` and flat adds.
-  - `integer_ops/mul.h`, `sub.cc`, `squared_difference.cc`: 256-byte LUT for scalar
-    muls, pre-scaled LUTs, and specialized LayerNorm broadcast loops.
-  - `reference/transpose.h`: 64-byte word-copy fast path for `perm = [0,2,1,3]`
-    (all 32 BERT transposes), plus blocked transpose in `batch_matmul.cc`.
-  - `reference/reduce.h` (`Mean`): direct contiguous 512-byte unrolled sum + shift
-    instead of generic `ReducedOutputOffset`/`NextIndex`.
-- **314554053 & 314551151 — CFU interface coordination**: Freeze any new `CUSTOM-0`
-  commands together and mirror them in `tests/bert_public_host.cc` (`software_cfu_raw`)
-  so RTL (`make test-rtl`) and TFLM overlays (`make test-host`) can iterate in parallel.
+- **314264019** completed INT8 Softmax lookup-table optimization with 366
+  element-wise comparisons and all five public cases passing on the host and
+  Arty A7. The contiguous INT8 ADD prototype is on `exp/int8-add-lut`.
+  The follow-up CPU work covers scalar and attention-mask ADD broadcast,
+  the INT8 `[0, 2, 1, 3]` transpose, 512-element Mean, and MUL.
+- **314551151** coordinates the NPU-facing kernels and driver, including
+  cache maintenance for weight buffers and staging for the `K = 125`
+  attention path. Coordinate any blocked transpose in `batch_matmul.cc`
+  with **314264019**.
+- **314554053 and 314551151** coordinate new `CUSTOM-0` commands and data
+  formats and mirror them in `tests/bert_public_host.cc` (`software_cfu_raw`)
+  to keep RTL and Host tests aligned.
 
 The current baseline CFU commands use `funct3 = 0`:
 
