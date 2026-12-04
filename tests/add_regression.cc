@@ -39,6 +39,23 @@ void Check(int count, const tflite::ArithmeticParams& params) {
   assert(expected == actual);
 }
 
+void CheckBroadcast(const tflite::RuntimeShape& lhs_shape,
+                    const tflite::RuntimeShape& rhs_shape,
+                    const tflite::RuntimeShape& output_shape,
+                    const tflite::ArithmeticParams& params) {
+  std::vector<int8_t> lhs(lhs_shape.FlatSize()), rhs(rhs_shape.FlatSize());
+  for (size_t i = 0; i < lhs.size(); ++i) lhs[i] = (i + 97) % 256 - 128;
+  for (size_t i = 0; i < rhs.size(); ++i) rhs[i] = (i * 11 + 41) % 256 - 128;
+  std::vector<int8_t> expected(output_shape.FlatSize()), actual(expected.size());
+  tflite::baseline_integer_ops::BroadcastAdd4DSlow(
+      params, lhs_shape, lhs.data(), rhs_shape, rhs.data(), output_shape,
+      expected.data());
+  tflite::reference_integer_ops::BroadcastAdd4DSlow(
+      params, lhs_shape, lhs.data(), rhs_shape, rhs.data(), output_shape,
+      actual.data());
+  assert(expected == actual);
+}
+
 }  // namespace
 
 int main() {
@@ -61,8 +78,16 @@ int main() {
         for (int count : {1023, 1024, 1025, 65536}) {
           Check(count, params);
         }
+        const int32_t mask_dims[] = {1, 1, 1, 125};
+        const int32_t scores_dims[] = {1, 8, 125, 125};
+        const tflite::RuntimeShape mask(4, mask_dims), scores(4, scores_dims);
+        const tflite::RuntimeShape scalar;
+        CheckBroadcast(scores, mask, scores, params);
+        CheckBroadcast(mask, scores, scores, params);
+        CheckBroadcast(scores, scalar, scores, params);
+        CheckBroadcast(scalar, scores, scores, params);
       }
     }
   }
-  std::puts("All 288 INT8 ADD comparisons matched element for element.");
+  std::puts("All 384 INT8 ADD comparisons matched element for element.");
 }

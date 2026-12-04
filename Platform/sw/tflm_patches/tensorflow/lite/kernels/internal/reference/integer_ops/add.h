@@ -161,6 +161,57 @@ inline void BroadcastAdd4DSlow(const ArithmeticParams& params,
                                const int8_t* input2_data,
                                const RuntimeShape& output_shape,
                                int8_t* output_data) {
+  const int size = output_shape.FlatSize();
+  if (size >= 1024) {
+    const int lhs_size = input1_shape.FlatSize();
+    const int rhs_size = input2_shape.FlatSize();
+    if ((lhs_size == 1 && rhs_size == size) ||
+        (rhs_size == 1 && lhs_size == size)) {
+      CheckArithmeticParams(params);
+      const bool lhs_scalar = lhs_size == 1;
+      const int8_t scalar = lhs_scalar ? input1_data[0] : input2_data[0];
+      const int8_t* dense = lhs_scalar ? input2_data : input1_data;
+      int8_t table[256];
+      for (int value = -128; value <= 127; ++value) {
+        const auto input = static_cast<int8_t>(value);
+        table[static_cast<uint8_t>(input)] = lhs_scalar
+            ? AddFunc(scalar, input, params) : AddFunc(input, scalar, params);
+      }
+      for (int i = 0; i < size; ++i) {
+        output_data[i] = table[static_cast<uint8_t>(dense[i])];
+      }
+      return;
+    }
+
+    if (input1_shape == output_shape && output_shape.DimensionsCount() == 4 &&
+        input2_shape.DimensionsCount() == 4 && input2_shape.Dims(0) == 1 &&
+        input2_shape.Dims(1) == 1 && input2_shape.Dims(2) == 1 &&
+        input2_shape.Dims(3) == 125 && output_shape.Dims(3) == 125) {
+      CheckArithmeticParams(params);
+      int32_t lhs_scale[256];
+      int32_t rhs_scale[125];
+      for (int value = -128; value <= 127; ++value) {
+        const auto input = static_cast<int8_t>(value);
+        lhs_scale[static_cast<uint8_t>(input)] = ScaleAddInput(
+            input, params.input1_offset, params.input1_multiplier,
+            params.input1_shift, params.left_shift);
+      }
+      for (int col = 0; col < 125; ++col) {
+        rhs_scale[col] = ScaleAddInput(
+            input2_data[col], params.input2_offset, params.input2_multiplier,
+            params.input2_shift, params.left_shift);
+      }
+      for (int row = 0; row < size; row += 125) {
+        for (int col = 0; col < 125; ++col) {
+          const int i = row + col;
+          output_data[i] = RequantizeAdd(
+              lhs_scale[static_cast<uint8_t>(input1_data[i])] + rhs_scale[col],
+              params);
+        }
+      }
+      return;
+    }
+  }
   BroadcastBinaryFunction4DSlow(params, input1_shape, input1_data, input2_shape,
                                 input2_data, output_shape, output_data,
                                 CheckArithmeticParams, AddFunc);

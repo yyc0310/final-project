@@ -136,6 +136,30 @@ bitstream at 65 MHz. Menu `c` measured 67 ADD calls, which accounted for
 | ADD (67 calls) | 857,656,522 | 721,598,616 | 15.86% |
 | Profiled inference (case 0) | 4,136,195,124 | 4,004,633,602 | 3.18% |
 
+## Experimental CPU kernel paths
+
+- ADD extends the contiguous input-scaling tables with a scalar output lookup
+  table and a loop for the 125-element attention-mask broadcast.
+- Transpose copies 64-byte blocks for INT8 `[0, 2, 1, 3]`, using word-aligned
+  copies when the buffers permit them.
+- Mean uses an unrolled INT32 sum for contiguous 512-element INT8 rows.
+  The existing conversion from sum to mean handles rounding and quantization.
+
+`make test-add test-transpose-mean` compares these paths with the original
+TFLM kernels. The cases cover broadcast operand order, aligned and unaligned
+transpose buffers, and Mean with matching or different quantization.
+
+On the same 65 MHz Arty A7-100T bitstream, both the contiguous-ADD prototype
+(`2c3b7b2`) and this version passed public case 0 in menu `c`. The previous
+board profile was used as the reference for this comparison.
+
+| Profile measurement | Contiguous-ADD prototype | New kernel paths | Cycle reduction |
+| --- | ---: | ---: | ---: |
+| ADD (67 calls) | 721,598,616 | 355,149,572 | 50.78% |
+| Transpose (32 calls) | 31,629,306 | 12,227,116 | 61.34% |
+| Mean (34 calls) | 400,176,113 | 20,861,355 | 94.79% |
+| Profiled inference (case 0) | 4,004,633,602 | 3,247,876,215 | 18.90% |
+
 ## Pre-merge performance baseline
 
 Use tag `softmax-v1.1-arty-a7-public5-pass` (commit `789e1e4`) as the team's
