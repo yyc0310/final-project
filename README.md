@@ -154,20 +154,39 @@ The course SIMD + AXI burst benchmark is a separate grading comparison.
 
 ## Three-person task assignment
 
-Replace the placeholders with team members' names before submitting the slides.
 Each member presents their assigned work.
 
 | Owner | Scope | Acceptance evidence |
 | --- | --- | --- |
-| Member 1 | NPU RTL and AXI burst DMA in `Platform/hw/srcs/NPU.v` | RTL tests for signed SIMD, partial words and DMA errors. Post-route timing and resource utilization. |
-| Member 2 | INT8 FullyConnected and BatchMatMul overlays in `Platform/sw/tflm_patches`, plus the shared driver in `Platform/sw/app/bert_matmul.h` | Host golden outputs and kernel-level profiling. Verify offsets, accumulator handling, requantization and fallback behavior. |
-| 314264019 | INT8 Softmax optimization, operator regression testing, and before-and-after performance measurement on the Arty A7. Owns the [Softmax overlay](Platform/sw/tflm_patches/tensorflow/lite/kernels/internal/reference/softmax.h) and its tests. | Compare operator outputs against the reference and verify all five public golden cases. Measure Softmax and end-to-end inference cycles before and after the optimization using the same board, bitstream, clock, and inputs. |
+| 314554053 (Member 1) | NPU microarchitecture and AXI burst DMA in `Platform/hw/srcs/NPU.v` (2D MAC/Systolic engine, on-chip buffering, hardware post-processing/writeback, optional HW cache coherence and clock tuning). | Verilator RTL tests (`make test-rtl`), Vivado post-route timing (WNS/WHS >= 0), and resource utilization reports. |
+| 314551151 (Member 2) | INT8 FullyConnected and BatchMatMul overlays in `Platform/sw/tflm_patches`, shared driver in `Platform/sw/app/bert_matmul.h`, and CPU-side optimization of remaining non-MatMul BERT operators. | Host golden outputs (`make test-host`), operator regression tests, and per-operator profiling (`c`) on the Arty A7. |
+| 314264019 (Member 3) | INT8 Softmax optimization, operator regression testing, and before-and-after performance measurement on the Arty A7. Owns the [Softmax overlay](Platform/sw/tflm_patches/tensorflow/lite/kernels/internal/reference/softmax.h) and its tests. | Compare operator outputs against the reference and verify all five public golden cases. Measure Softmax and end-to-end inference cycles before and after the optimization using the same board, bitstream, clock, and inputs. |
 
 For Softmax, 366 operator comparisons matched the reference element for
 element, and all five public golden cases passed on the host.
 
-Members 1 and 2 coordinate changes to the CFU interface across the RTL, driver
-and test models. The commands use `funct3 = 0`.
+### Optimization roadmap notes
+
+- **314551151 (Member 2) — high-impact SW targets**: After the Softmax optimization,
+  non-MatMul CPU operators still account for ~59% of case-0 cycles. Beyond updating
+  `bert_matmul.h` / `fully_connected.h` / `batch_matmul.h` for the upgraded NPU
+  (and removing redundant `cbo_clean` on read-only `.rodata` weights and repeated
+  `K = 125` `memcpy`/`cbo_clean` in `Attn x V`), high-ROI overlays under
+  `Platform/sw/tflm_patches` include:
+  - `integer_ops/add.h` (~20.7% of baseline): pre-scale inputs with 256-entry LUTs
+    (cutting 3 -> 1 64-bit muls), use a 256-byte LUT for scalar adds, and replace
+    `BroadcastBinaryFunction4DSlow` for `[1x8x125x125] + [1x1x1x125]` and flat adds.
+  - `integer_ops/mul.h`, `sub.cc`, `squared_difference.cc`: 256-byte LUT for scalar
+    muls, pre-scaled LUTs, and specialized LayerNorm broadcast loops.
+  - `reference/transpose.h`: 64-byte word-copy fast path for `perm = [0,2,1,3]`
+    (all 32 BERT transposes), plus blocked transpose in `batch_matmul.cc`.
+  - `reference/reduce.h` (`Mean`): direct contiguous 512-byte unrolled sum + shift
+    instead of generic `ReducedOutputOffset`/`NextIndex`.
+- **314554053 & 314551151 — CFU interface coordination**: Freeze any new `CUSTOM-0`
+  commands together and mirror them in `tests/bert_public_host.cc` (`software_cfu_raw`)
+  so RTL (`make test-rtl`) and TFLM overlays (`make test-host`) can iterate in parallel.
+
+The current baseline CFU commands use `funct3 = 0`:
 
 | Command (`funct7`) | `rs1` | `rs2` | Result |
 | --- | --- | --- | --- |
