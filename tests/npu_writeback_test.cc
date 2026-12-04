@@ -21,15 +21,16 @@ void Tick(Vnpu_axi_writeback& dut) {
   dut.eval();
 }
 
-enum Order { kRandom, kDataFirst, kAddressFirst };
+enum Order { kRandom, kDataFirst, kAddressFirst, kDelayedData };
 
-void Check(Vnpu_axi_writeback& dut, std::mt19937& rng, uint32_t addr,
+unsigned Check(Vnpu_axi_writeback& dut, std::mt19937& rng, uint32_t addr,
            uint32_t size, Order order, bool fail_first_burst = false) {
   constexpr uint32_t kBase = 0x60000000;
   std::vector<uint8_t> memory(8192, 0x5a), expected = memory;
   const bool invalid = uint64_t{addr} + size > (uint64_t{1} << 32);
   unsigned sent = 0, written = 0, responses = 0, cycle = 0;
   unsigned response_delay = 0, beat_count = 0;
+  unsigned address_cycle = 0;
   uint32_t burst_addr = 0, next_awaddr = addr & ~3u;
   bool got_addr = false, got_data = false, responding = false;
   bool aw_stalled = false, w_stalled = false;
@@ -48,10 +49,15 @@ void Check(Vnpu_axi_writeback& dut, std::mt19937& rng, uint32_t addr,
   bool source_stalled = false;
   while (!dut.done) {
     assert(++cycle < 20000);
-    dut.in_valid = source_stalled || (sent < size && rng() % 4 != 0);
+    dut.in_valid = source_stalled ||
+                   (sent < size && (order == kDelayedData || rng() % 4 != 0));
     dut.in_data = (sent * 37 + 23) & 255;
     dut.M_AXI_AWREADY = order == kDataFirst ? got_data : rng() % 3 != 0;
     dut.M_AXI_WREADY = order == kAddressFirst ? got_addr : rng() % 3 != 0;
+    if (order == kDelayedData) {
+      dut.M_AXI_AWREADY = 1;
+      dut.M_AXI_WREADY = got_addr && cycle - address_cycle >= 3;
+    }
     if (responding && response_delay != 0) --response_delay;
     dut.M_AXI_BVALID = responding && response_delay == 0;
     dut.M_AXI_BRESP = fail_first_burst ? 2 : 0;
@@ -77,6 +83,7 @@ void Check(Vnpu_axi_writeback& dut, std::mt19937& rng, uint32_t addr,
     if (dut.M_AXI_AWVALID && dut.M_AXI_AWREADY) {
       assert(!got_addr && !responding);
       burst_addr = dut.M_AXI_AWADDR;
+      address_cycle = cycle;
       beat_count = dut.M_AXI_AWLEN + 1u;
       assert(burst_addr == next_awaddr && beat_count <= 16);
       assert((burst_addr & 4095u) + beat_count * 4 <= 4096);
@@ -113,7 +120,7 @@ void Check(Vnpu_axi_writeback& dut, std::mt19937& rng, uint32_t addr,
       }
       got_addr = got_data = false;
       responding = true;
-      response_delay = 1 + rng() % 8;
+      response_delay = order == kDelayedData ? 1 : 1 + rng() % 8;
       beats.clear();
     }
     Tick(dut);
@@ -136,6 +143,7 @@ void Check(Vnpu_axi_writeback& dut, std::mt19937& rng, uint32_t addr,
   dut.M_AXI_BVALID = 0;
   Tick(dut);
   assert(!dut.done && dut.start_ready);
+  return cycle;
 }
 
 int main() {
@@ -165,6 +173,13 @@ int main() {
     cases += 2;
   }
   Check(dut, rng, 0xfffffffe, 3, kRandom);
+  const unsigned aligned_cycles =
+      Check(dut, rng, 0x60000000, 4, kDelayedData);
+  const unsigned split_cycles =
+      Check(dut, rng, 0x60000fff, 4, kDelayedData);
+  assert(aligned_cycles <= 7 && split_cycles <= 12);
+  std::printf("AXI writeback scheduling: aligned %u cycles, split %u cycles\n",
+              aligned_cycles, split_cycles);
   std::printf("PASS %u AXI writeback cases with byte, burst and response checks\n",
-              cases + 1);
+              cases + 3);
 }

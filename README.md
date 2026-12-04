@@ -187,9 +187,16 @@ into 32-bit AXI writes. It buffers up to 16 beats per burst, splits at 4 KiB
 boundaries, and uses byte strobes for partial first and last words. It
 finishes after the last successful write response or reports an error on the
 first failed response. A failed command can leave bytes already written.
-`make test-writeback` passed 217 cases with an AXI memory model. At 65 MHz,
-the standalone Vivado out-of-context run reported WNS +6.431 ns and
-WHS +0.084 ns. Both modules are wired into `NPU.v`, and `make test-rtl`
+
+The writeback scheduler can issue AW while packing input bytes. In the RTL
+memory model with WREADY asserted three cycles after AW acceptance, a
+four-byte write takes 7 cycles instead of 10 at an aligned address, and
+12 instead of 16 at a 4 KiB split. These measurements exclude the CFU
+and quantization pipeline.
+
+`make test-writeback` passed 219 cases with an AXI memory model. At 65 MHz,
+the updated standalone Vivado out-of-context run reported WNS +6.038 ns
+and WHS +0.095 ns. Both modules are wired into `NPU.v`, and `make test-rtl`
 compares bytes written through the top-level AXI ports with the TFLM
 reference, including a 4 KiB split and a failed response followed by a retry.
 The INT8 FullyConnected and BatchMatMul paths use hardware writeback by
@@ -208,8 +215,9 @@ make -C Platform/sw -j4 all BUILD_DIR="$PWD/Platform/build/writeback-off" BERT_U
 make -C Platform/sw -j4 all BUILD_DIR="$PWD/Platform/build/writeback-on" BERT_USE_NPU_WRITEBACK=1
 ```
 
-An Arty A7-100T A/B test used the same 65 MHz writeback-capable bitstream,
-model, and five public inputs with profiling disabled (menu `t`). Both
+The `npu-writeback-v0.2-tflm-arty-a7-public5-pass` A/B test used the same
+65 MHz Arty A7-100T bitstream, model, and five public inputs with profiling
+disabled (menu `t`). Both
 firmware variants passed all five golden cases. Each hardware-writeback
 inference completed 178 matrices with zero writeback fallbacks.
 

@@ -47,6 +47,9 @@ module npu_axi_writeback (
     wire [6:0] buffer_bytes = 7'd64 - {5'd0, lane};
     wire [6:0] capacity = page_bytes < {6'd0, buffer_bytes}
                                ? page_bytes[6:0] : buffer_bytes;
+    wire [6:0] burst_bytes = remaining < {25'd0, capacity}
+                                 ? remaining[6:0] : capacity;
+    wire [6:0] last_byte = {5'd0, lane} + burst_bytes - 7'd1;
     wire [32:0] end_addr = {1'b0, start_addr} + {1'b0, start_bytes};
     wire aw_done = !aw_pending || M_AXI_AWREADY;
     wire w_done = !w_pending || (M_AXI_WREADY && M_AXI_WLAST);
@@ -58,7 +61,7 @@ module npu_axi_writeback (
     assign M_AXI_AWLEN = {4'd0, last_word};
     assign M_AXI_AWSIZE = 3'b010;
     assign M_AXI_AWBURST = 2'b01;
-    assign M_AXI_AWVALID = state == SEND && aw_pending;
+    assign M_AXI_AWVALID = (state == FILL || state == SEND) && aw_pending;
     assign M_AXI_WVALID = state == SEND && w_pending;
     assign M_AXI_WDATA = burst_data[send_word];
     assign M_AXI_WSTRB = burst_strb[send_word];
@@ -90,6 +93,7 @@ module npu_axi_writeback (
             w_pending <= 0;
         end else begin
             done <= 0;
+            if (M_AXI_AWVALID && M_AXI_AWREADY) aw_pending <= 0;
             case (state)
                 IDLE: if (start_valid) begin
                     error <= end_addr > 33'h100000000;
@@ -103,8 +107,11 @@ module npu_axi_writeback (
                 end
                 PREPARE: begin
                     M_AXI_AWADDR <= {byte_addr[31:2], 2'b00};
-                    burst_bytes_left <= remaining < {25'd0, capacity}
-                                          ? remaining[6:0] : capacity;
+                    burst_bytes_left <= burst_bytes;
+                    // Start AW while packing bytes. W can still proceed if the
+                    // slave holds AWREADY low until it has accepted the data.
+                    last_word <= last_byte[5:2];
+                    aw_pending <= 1;
                     fill_word <= 0;
                     partial_data <= 0;
                     partial_strb <= 0;
@@ -125,16 +132,13 @@ module npu_axi_writeback (
                         partial_strb <= packed_strb;
                     end
                     if (burst_bytes_left == 1) begin
-                        last_word <= fill_word;
                         send_word <= 0;
-                        aw_pending <= 1;
                         w_pending <= 1;
                         state <= SEND;
                     end
                 end
                 SEND: begin
                     // AW and W can make progress in either order.
-                    if (M_AXI_AWVALID && M_AXI_AWREADY) aw_pending <= 0;
                     if (M_AXI_WVALID && M_AXI_WREADY) begin
                         if (M_AXI_WLAST) w_pending <= 0;
                         else send_word <= send_word + 4'd1;
