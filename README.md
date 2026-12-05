@@ -388,6 +388,23 @@ Fusion saved 20,226,500 cycles (0.595%) within the diagnostic firmware.
 The board comparison covers case 0. The fused diagnostic firmware's
 median remained above the v0.3 release firmware's case 0 median.
 
+The v0.3 release firmware was then remeasured on the same command-24
+bitstream. Its unprofiled case 0 took 3,369,574,006 cycles, compared with
+the fused diagnostic median of 3,378,302,283 cycles. The fused diagnostic
+run remained 8,728,277 cycles slower on the matched bitstream.
+
+All three case-0 profiling runs below passed golden validation with 178
+completed hardware-writeback matrices and no fallbacks.
+
+| Profile measurement | v0.3 release firmware | Diagnostic separate | Diagnostic fused |
+| --- | ---: | ---: | ---: |
+| FullyConnected (50 calls) | 585,195,874 | 617,543,037 | 600,690,635 |
+| BatchMatMul (16 calls) | 234,736,817 | 237,619,130 | 235,160,502 |
+| Total inference | 3,370,040,499 | 3,400,230,831 | 3,380,916,562 |
+
+FullyConnected accounts for the largest increase against the release
+firmware. These operator totals include the complete driver call.
+
 Build the standalone Arty A7 writeback smoke firmware with:
 
 ```sh
