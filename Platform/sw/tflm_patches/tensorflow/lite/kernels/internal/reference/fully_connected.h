@@ -33,7 +33,8 @@ inline bool TryBertFullyConnectedInt8(
     int depth, int8_t* output) {
   return bert_accel::TryMatrix(input, weights, batches, channels, depth,
                                params.input_offset, params.weights_offset,
-                               params, bias, output);
+                               params, bias, output,
+                               /*allow_row_writeback=*/true);
 }
 
 

@@ -1,11 +1,11 @@
 .DEFAULT_GOAL := sw_build
 
 VERILATOR ?= verilator
-.PHONY: prog run sw_build test test-rtl test-host test-softmax test-uart test-postprocess test-writeback
+.PHONY: prog run sw_build test test-rtl test-host test-softmax test-uart test-postprocess test-writeback test-writeback-tile test-writeback-rows
 prog run sw_build:
 	$(MAKE) -C Platform $@
 
-test: test-rtl test-host test-softmax test-uart test-postprocess test-writeback
+test: test-rtl test-host test-softmax test-uart test-postprocess test-writeback test-writeback-tile test-writeback-rows
 
 test-rtl:
 	@mkdir -p "$(CURDIR)/Platform/build"
@@ -16,6 +16,7 @@ test-rtl:
 			-CFLAGS "-I$(CURDIR)/tflite-micro -I$(CURDIR)/tflite-micro/third_party/gemmlowp -UNDEBUG" \
 			--Mdir "$$build_dir" --top-module NPU \
 			Platform/hw/srcs/NPU.v Platform/hw/srcs/npu_axi_writeback.v \
+			Platform/hw/srcs/npu_writeback_rows.v \
 			Platform/hw/srcs/npu_quantized_postprocess.v \
 			"$(CURDIR)/tests/npu_matmul_test.cc"; \
 		"$$build_dir/VNPU"
@@ -61,3 +62,27 @@ test-writeback:
 			Platform/hw/srcs/npu_axi_writeback.v \
 			"$(CURDIR)/tests/npu_writeback_test.cc"; \
 		"$$build_dir/Vnpu_axi_writeback"
+
+test-writeback-tile:
+	@mkdir -p "$(CURDIR)/Platform/build"
+	@set -e; \
+		build_dir=$$(mktemp -d "$(CURDIR)/Platform/build/writeback_tile_test.XXXXXX"); \
+		trap 'rm -rf "$$build_dir"' EXIT; \
+		$(VERILATOR) --cc --exe --build -j 2 -CFLAGS "-UNDEBUG" \
+			--Mdir "$$build_dir" --top-module npu_writeback_tile_compare \
+			Platform/hw/srcs/npu_axi_writeback.v \
+			Platform/hw/srcs/npu_writeback_tile.v \
+			tests/npu_writeback_tile_compare.v \
+			"$(CURDIR)/tests/npu_writeback_tile_test.cc"; \
+		"$$build_dir/Vnpu_writeback_tile_compare"
+
+test-writeback-rows:
+	@mkdir -p "$(CURDIR)/Platform/build"
+	@set -e; \
+		build_dir=$$(mktemp -d "$(CURDIR)/Platform/build/writeback_rows_test.XXXXXX"); \
+		trap 'rm -rf "$$build_dir"' EXIT; \
+		$(VERILATOR) --cc --exe --build -j 2 -CFLAGS "-UNDEBUG" \
+			--Mdir "$$build_dir" --top-module npu_writeback_rows \
+			Platform/hw/srcs/npu_writeback_rows.v \
+			"$(CURDIR)/tests/npu_writeback_rows_test.cc"; \
+		"$$build_dir/Vnpu_writeback_rows"

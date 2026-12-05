@@ -33,6 +33,8 @@ int fail_writeback_after = -1;
 uint64_t dots, fused_commands;
 alignas(16) uint8_t arena[8000000];
 
+uint64_t staged_groups = 0;
+
 int SignedOffset(uint32_t value) {
   const int low = value & 511;
   return low >= 256 ? low - 512 : low;
@@ -43,6 +45,12 @@ int SignedOffset(uint32_t value) {
 uint32_t software_cfu_raw(uint32_t funct3, uint32_t command, CfuWord x,
                           CfuWord y) {
   assert(funct3 == 0);
+  static int8_t staged[128][64];
+  const auto quantize = [](unsigned bank) {
+    const int32_t result = tflite::MultiplyByQuantizedMultiplier(
+        sums[bank] + bias[bank], output_multiplier, output_shift) + output_offset;
+    return static_cast<int8_t>(std::max(output_min, std::min(output_max, result)));
+  };
   switch (command) {
     case 16:
       depth = x;
@@ -96,12 +104,7 @@ uint32_t software_cfu_raw(uint32_t funct3, uint32_t command, CfuWord x,
         return 1;
       }
       if (fail_writeback_after > 0) --fail_writeback_after;
-      for (unsigned bank = 0; bank < y; ++bank) {
-        const int32_t result = tflite::MultiplyByQuantizedMultiplier(
-            sums[bank] + bias[bank], output_multiplier, output_shift) +
-            output_offset;
-        output[bank] = std::max(output_min, std::min(output_max, result));
-      }
+      for (unsigned bank = 0; bank < y; ++bank) output[bank] = quantize(bank);
       return 0;
     }
     case 24:
@@ -111,6 +114,26 @@ uint32_t software_cfu_raw(uint32_t funct3, uint32_t command, CfuWord x,
       ++fused_commands;
       software_cfu_raw(0, 19, y - 1, 0);
       return software_cfu_raw(0, 23, x, y);
+    case 25: {
+      if (!quant_valid || depth <= 0 || x >= 2048 || y == 0 || y > 4) return 1;
+      software_cfu_raw(0, 19, y - 1, 0);
+      auto* group = staged[x >> 4] + (x & 15) * 4;
+      for (unsigned bank = 0; bank < y; ++bank) group[bank] = quantize(bank);
+      ++staged_groups;
+      return 0;
+    }
+    case 26: {
+      const unsigned length = y & 127;
+      if (y >= 16384 || length == 0 || length > 64) return 1;
+      auto* output = reinterpret_cast<int8_t*>(x);
+      if (fail_writeback_after == 0) {
+        output[0] = 99;
+        return 1;
+      }
+      if (fail_writeback_after > 0) --fail_writeback_after;
+      std::memcpy(output, staged[y >> 7], length);
+      return 0;
+    }
     default:
       assert(false && "unknown NPU command");
       return 1;
@@ -158,6 +181,25 @@ int main(int argc, char** argv) {
     fail_writeback_after = -1;
   }
 
+  // Force an error after the first row was flushed, then verify that the
+  // reference path replaces both rows, including the partial second write.
+  const int32_t row_filter_dims[] = {5, 4}, row_output_dims[] = {2, 5};
+  int8_t row_weights[20];
+  int8_t row_output[10]{};
+  std::fill_n(row_weights, 20, 2);
+  bert_accel::RowWritebackMode() = true;
+  bert_accel::WritebackCounters() = {};
+  fail_writeback_after = 1;
+  const uint64_t staged_before_error = staged_groups;
+  tflite::reference_integer_ops::FullyConnected(
+      fc_params, tflite::RuntimeShape(2, input_dims), fc_input,
+      tflite::RuntimeShape(2, row_filter_dims), row_weights, tflite::RuntimeShape(1),
+      nullptr, tflite::RuntimeShape(2, row_output_dims), row_output);
+  assert(staged_groups - staged_before_error == 4);
+  assert(fail_writeback_after == 0 && bert_accel::WritebackCounters().failed == 1);
+  for (int i = 0; i < 10; ++i) assert(row_output[i] == (i < 5 ? 10 : -10));
+  fail_writeback_after = -1;
+
   std::ifstream input(argv[1], std::ios::binary);
   const std::vector<uint8_t> bytes((std::istreambuf_iterator<char>(input)), {});
   if (bytes.empty()) return 2;
@@ -170,13 +212,17 @@ int main(int argc, char** argv) {
 
   const size_t count = model_io_sample_count();
   assert(count == sizeof(public_golden_output) / sizeof(public_golden_output[0]));
-  for (bool fused : {false, true}) {
+  for (int mode = 0; mode < 3; ++mode) {
+    const bool fused = mode == 1;
+    const bool row_writeback = mode == 2;
     bert_accel::FusedWritebackMode() = fused;
+    bert_accel::RowWritebackMode() = row_writeback;
     for (size_t sample = 0; sample < count; ++sample) {
       model_io_prepare_input(interpreter.input(0), sample);
       model_io_prepare_input(interpreter.input(1), sample);
       const uint64_t before = dots;
       const uint64_t fused_before = fused_commands;
+      const uint64_t staged_before = staged_groups;
       bert_accel::WritebackCounters() = {};
       if (interpreter.Invoke() != kTfLiteOk) return 4;
       const auto* output = interpreter.output(0);
@@ -189,13 +235,14 @@ int main(int argc, char** argv) {
       }
       std::printf("PASS public_test_%zu (%llu NPU dot products)\n", sample,
                   static_cast<unsigned long long>(dots - before));
-      if (dots == before || (fused_commands > fused_before) != fused) return 6;
+      if (dots == before || (fused_commands > fused_before) != fused ||
+          (staged_groups > staged_before) != row_writeback) return 6;
       const auto writeback = bert_accel::WritebackCounters();
       std::printf("NPU writeback matrices: %u complete, %u fallback\n",
                   writeback.completed, writeback.failed);
       if (writeback.completed == 0 || writeback.failed != 0) return 7;
     }
     std::printf("PASS %zu/%zu public cases through host NPU command model (%s)\n",
-                count, count, fused ? "fused" : "separate");
+                count, count, row_writeback ? "row writeback" : (fused ? "fused" : "separate"));
   }
 }

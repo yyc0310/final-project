@@ -422,6 +422,96 @@ ordering of the full FullyConnected totals, so the samples identify phase
 costs without explaining the uninstrumented regression. The uninstrumented
 `b` measurements remain the release performance reference.
 
+#### FullyConnected row writeback prototype
+
+Run `make test-writeback-tile` to compare issuing one write per four
+output bytes with collecting up to 64 consecutive INT8 outputs from a row
+and passing them to the existing AXI writer. Both runs use the same
+Verilator AXI responder with address and data stalls and a delayed write
+response. The cycle counts include submission, collection, and completion.
+
+| Destination and size | Four-byte writes (AW/B) | Tile write (AW/B) | Four-byte cycles | Tile cycles |
+| --- | ---: | ---: | ---: | ---: |
+| Aligned, 64 bytes | 16/16 | 1/1 | 160 | 109 |
+| Crosses 4 KiB, 64 bytes | 17/17 | 2/2 | 197 | 115 |
+| Unaligned tail, 13 bytes | 4/4 | 1/1 | 45 | 29 |
+
+The test checks byte values, untouched neighboring bytes, the 4 KiB
+boundary, and error propagation and retry. The prototype is standalone.
+The current FullyConnected driver reuses each group of weight rows across
+all input rows. Integration must account for that reuse while collecting
+consecutive output columns for a row. The table measures the writeback
+path in simulation.
+
+The buffer uses four 16-byte banks. Each bank receives at most one
+byte per cycle, including when a group crosses a four-byte boundary.
+Mixed group sizes are tested for every tile length from 1 to 64 bytes.
+The writeback cycle counts above are unchanged with the banked buffer.
+
+Vivado out-of-context post-route results on the XC7A100T at 65 MHz
+cover internal paths. Full-system timing and resource use require an
+integrated build.
+
+| Design | Slice LUTs | Slice registers | WNS (ns) | WHS (ns) |
+| --- | ---: | ---: | ---: | ---: |
+| AXI writer alone | 290 | 156 | +6.038 | +0.095 |
+| AXI writer with original tile buffer | 2,121 | 734 | +5.135 | +0.099 |
+| AXI writer with four-bank tile buffer | 423 | 215 | +5.376 | +0.081 |
+
+#### FullyConnected row writeback integration
+
+Use the matching NPU bitstream with this experimental firmware.
+
+```sh
+make -C Platform/sw -j4 all \
+  BUILD_DIR="$PWD/Platform/build/row-writeback-system/firmware" \
+  BERT_USE_NPU_ROW_WRITEBACK=1
+```
+
+The default firmware uses the existing writeback commands. The
+experimental path applies to FullyConnected matrices with at most 128
+input rows and more than four output columns.
+
+Command 25 runs MAC and requantization and stages one packed group at
+`(row << 4) | group`. The driver fills all groups of the active stripe
+before flushing it. Command 26 takes a DDR destination and
+`(row << 7) | byte_count`, then streams 1–64 bytes from that row into
+the existing AXI writer. The 8 KiB staging memory uses two RAMB36 tiles
+in standalone synthesis. The existing cache synchronization and
+reference fallback also cover failures during the stripe flush.
+
+For the 50 FullyConnected nodes in the bundled model, the weight-load
+schedule remains 37,378 weight vectors per inference. Reversing the
+loops to process a complete output row at a time would load 4,608,514
+weight vectors with the current four weight banks. The staged schedule
+reduces logical write requests from 1,152,129 to 72,009. Physical AXI
+burst counts can differ when a request crosses a 4 KiB boundary.
+
+The integrated Verilator test runs the same sixteen four-lane MAC and
+requantization operations with preloaded operands. On its AXI responder,
+the aligned 64-byte result took 864 cycles with command 24 and 856
+cycles with commands 25 and 26. Write responses dropped from 16 to 1.
+
+
+Arty A7 verification at 65 MHz passed all five public cases with
+178 hardware-writeback matrices and zero fallbacks per case. SoC
+post-route WNS was +0.178 ns and WHS was +0.010 ns. The comparison uses
+the recorded v0.3 release results at the same clock and with the same
+fixtures. Each version uses its own firmware and bitstream.
+
+| Public case | v0.3 cycles | Row writeback cycles | Change |
+| --- | ---: | ---: | ---: |
+| 0 | 3,369,574,526 | 3,349,155,705 | -0.606% |
+| 1 | 3,370,056,541 | 3,349,636,647 | -0.606% |
+| 2 | 3,368,669,309 | 3,348,232,398 | -0.607% |
+| 3 | 3,367,246,963 | 3,346,806,857 | -0.607% |
+| 4 | 3,367,051,765 | 3,346,522,329 | -0.610% |
+| **Total** | 16,842,599,104 | 16,740,353,936 | -0.607% |
+
+Total inference time at 65 MHz was 257.544 s, compared with 259.117 s for v0.3.
+
+#### Arty A7 writeback smoke test
+
 Build the standalone Arty A7 writeback smoke firmware with:
 
 ```sh

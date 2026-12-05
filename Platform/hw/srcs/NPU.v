@@ -66,10 +66,13 @@ module NPU (
 );
     // CUSTOM-0 funct3=0: 5 scalar add, 16 configure, 17 load A, 18 load B,
     // 19 dot, 20 read sum, 21 configure output, 22 set bank bias, 23 write,
-    // 24 dot and write.
+    // 24 dot and write, 25 dot and stage (rs1={row,group}, rs2=lanes),
+    // 26 flush one staged row (rs1=DDR address, rs2={row,byte count}).
     localparam [3:0] IDLE = 0, REPLY = 1, BURST = 2, ADDRESS = 3,
                      READ = 4, DRAIN = 5, MAC = 6,
-                     WRITE_START = 7, WRITE_STREAM = 8;
+                     WRITE_START = 7, WRITE_STREAM = 8, STAGE = 9,
+                     ROW_START = 10, ROW_FETCH = 11, ROW_STREAM = 12,
+                     ROW_RESPONSE = 13;
     reg [3:0] state;
     reg [10:0] words;
     reg [1:0] tail;
@@ -90,6 +93,18 @@ module NPU (
     reg [31:0] output_bias [0:3];
     reg [31:0] write_addr;
     reg [2:0] write_count, write_index;
+    reg dot_stage;
+    reg [6:0] staged_row, row_bytes, row_index;
+    reg [3:0] staged_group;
+    reg [2:0] stage_index;
+    reg [23:0] stage_prefix;
+    wire [31:0] staged_data;
+    wire stage_store = state == STAGE && post_valid &&
+                       stage_index + 3'd1 == write_count;
+    wire row_start = state == ROW_START;
+    wire row_stream = state == ROW_STREAM;
+    wire writer_ready;
+    wire [31:0] stage_word = {24'd0, post_data} << (8 * stage_index);
     integer bias_bank;
 
     wire post_in_ready, post_valid, post_ready;
@@ -97,14 +112,24 @@ module NPU (
     wire write_start_ready, write_done, write_error;
     wire [31:0] write_awaddr, write_wdata;
     wire write_awvalid, write_wvalid, write_wlast;
-    wire fused_dot = funct7_i == 32'd24;
+    wire stage_dot = funct7_i == 32'd25;
+    wire fused_dot = funct7_i == 32'd24 || stage_dot;
     wire [1:0] requested_bank = fused_dot ? rs2_i[1:0] - 2'd1 : rs1_i[1:0];
     wire valid_dot_request = words != 0 &&
         (fused_dot ? quant_valid && rs2_i >= 1 && rs2_i <= 4 : rs1_i <= 3);
 
+    npu_writeback_rows row_buffer (
+        .clk(clk), .write_en(stage_store), .write_row(staged_row),
+        .write_group(staged_group), .write_data({8'd0, stage_prefix} | stage_word),
+        .read_en(state == ROW_FETCH), .read_row(staged_row),
+        .read_group(row_index[5:2]), .read_data(staged_data)
+    );
+
+    assign post_ready = state == STAGE || writer_ready;
+
     npu_quantized_postprocess postprocess (
-        .clk(clk), .rst_n(rst_n && state == WRITE_STREAM),
-        .in_valid(state == WRITE_STREAM && write_index < write_count),
+        .clk(clk), .rst_n(rst_n && (state == WRITE_STREAM || state == STAGE)),
+        .in_valid((state == WRITE_STREAM || state == STAGE) && write_index < write_count),
         .in_ready(post_in_ready), .in_accumulator(sums[write_index[1:0]]),
         .in_bias(output_bias[write_index[1:0]]),
         .in_multiplier(output_multiplier), .in_shift(output_params[5:0]),
@@ -116,10 +141,11 @@ module NPU (
 
     npu_axi_writeback writeback (
         .clk(clk), .rst_n(rst_n),
-        .start_valid(state == WRITE_START), .start_ready(write_start_ready),
-        .start_addr(write_addr), .start_bytes({29'd0, write_count}),
-        .in_valid(post_valid && state == WRITE_STREAM),
-        .in_ready(post_ready), .in_data(post_data),
+        .start_valid(state == WRITE_START || row_start), .start_ready(write_start_ready),
+        .start_addr(write_addr), .start_bytes(row_start ? {25'd0, row_bytes} : {29'd0, write_count}),
+        .in_valid((post_valid && state == WRITE_STREAM) || row_stream),
+        .in_ready(writer_ready),
+        .in_data(row_stream ? staged_data[8 * row_index[1:0] +: 8] : post_data),
         .done(write_done), .error(write_error),
         .M_AXI_AWADDR(write_awaddr), .M_AXI_AWLEN(M_AXI_AWLEN),
         .M_AXI_AWSIZE(M_AXI_AWSIZE), .M_AXI_AWBURST(M_AXI_AWBURST),
@@ -238,6 +264,13 @@ module NPU (
             write_addr <= 0;
             write_count <= 0;
             write_index <= 0;
+            dot_stage <= 0;
+            staged_row <= 0;
+            staged_group <= 0;
+            row_bytes <= 0;
+            row_index <= 0;
+            stage_index <= 0;
+            stage_prefix <= 0;
             for (bias_bank = 0; bias_bank < 4; bias_bank = bias_bank + 1)
                 output_bias[bias_bank] <= 0;
         end else begin
@@ -284,14 +317,21 @@ module NPU (
                                     state <= BURST;
                                 end
                             end
-                            19, 24: begin
-                                if (!valid_dot_request)
+                            19, 24, 25: begin
+                                if (!valid_dot_request || (stage_dot && rs1_i[31:11] != 0))
                                     NPU_out <= 1;
                                 else begin
                                     last_bank <= requested_bank;
                                     issue_index <= 0;
                                     result_valid <= 0;
                                     dot_writeback <= fused_dot;
+                                    dot_stage <= stage_dot;
+                                    if (stage_dot) begin
+                                        staged_row <= rs1_i[10:4];
+                                        staged_group <= rs1_i[3:0];
+                                        stage_index <= 0;
+                                        stage_prefix <= 0;
+                                    end
                                     if (fused_dot) begin
                                         write_addr <= rs1_i;
                                         write_count <= rs2_i[2:0];
@@ -328,6 +368,18 @@ module NPU (
                                     state <= WRITE_START;
                                 end
                             end
+                            26: begin
+                                if (rs2_i[31:14] != 0 || rs2_i[6:0] == 0 ||
+                                    rs2_i[6:0] > 64)
+                                    NPU_out <= 1;
+                                else begin
+                                    write_addr <= rs1_i;
+                                    staged_row <= rs2_i[13:7];
+                                    row_bytes <= rs2_i[6:0];
+                                    row_index <= 0;
+                                    state <= ROW_START;
+                                end
+                            end
                             default: NPU_out <= 1;
                         endcase
                     end else NPU_out <= 1;
@@ -359,7 +411,7 @@ module NPU (
                 MAC: if (!issuing && !read_valid && !product_valid &&
                          !reduce_valid) begin
                     result_valid <= 1;
-                    state <= dot_writeback ? WRITE_START : REPLY;
+                    state <= dot_stage ? STAGE : (dot_writeback ? WRITE_START : REPLY);
                 end
                 WRITE_START: if (write_start_ready) state <= WRITE_STREAM;
                 WRITE_STREAM: begin
@@ -369,6 +421,36 @@ module NPU (
                         NPU_out <= {31'd0, write_error};
                         state <= REPLY;
                     end
+                end
+                STAGE: begin
+                    if (post_in_ready && write_index < write_count)
+                        write_index <= write_index + 3'd1;
+                    if (post_valid) begin
+                        stage_prefix <= stage_prefix | stage_word[23:0];
+                        stage_index <= stage_index + 3'd1;
+                        if (stage_store) state <= REPLY;
+                    end
+                end
+                ROW_START: if (write_start_ready) state <= ROW_FETCH;
+                ROW_FETCH: begin
+                    if (write_done) begin
+                        NPU_out <= {31'd0, write_error};
+                        state <= REPLY;
+                    end else state <= ROW_STREAM;
+                end
+                ROW_STREAM: begin
+                    if (write_done) begin
+                        NPU_out <= {31'd0, write_error};
+                        state <= REPLY;
+                    end else if (writer_ready) begin
+                        row_index <= row_index + 7'd1;
+                        if (row_index + 7'd1 == row_bytes) state <= ROW_RESPONSE;
+                        else if (row_index[1:0] == 3) state <= ROW_FETCH;
+                    end
+                end
+                ROW_RESPONSE: if (write_done) begin
+                    NPU_out <= {31'd0, write_error};
+                    state <= REPLY;
                 end
                 REPLY: begin
                     NPU_done <= 1;

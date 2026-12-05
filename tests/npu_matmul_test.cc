@@ -236,6 +236,69 @@ void CheckOutputWrite() {
   assert(bench.Command(24, Bench::kBase + kOutput, 4) == 0);
   assert(bench.write_responses == before_error + 3);
   std::puts("PASS fused output for 1-4 banks, split writes and error retry");
+
+  // Store by column group, then drain by row with no AXI writes during staging.
+  constexpr unsigned kRows = 2, kGroups = 16;
+  const unsigned before_stage = bench.write_responses;
+  auto staged_memory = bench.memory;
+  std::array<std::array<uint8_t, 64>, kRows> staged{};
+  bench.allow_writes = false;
+  assert(bench.Command(25, 2048, 4) == 1);
+  for (unsigned group = 0; group < kGroups; ++group) {
+    for (unsigned row = 0; row < kRows; ++row) {
+      if (row == 1 && group > 3) continue;
+      const unsigned lanes = row == 1 && group == 3 ? 3 : 4;
+      for (unsigned lane = 0; lane < lanes; ++lane) {
+        const int bias = 16 * group + 8 * row - 21 * lane;
+        assert(bench.Command(22, lane, bias) == 0);
+        const int quantized = tflite::MultiplyByQuantizedMultiplier(
+            sums[lane] + bias, kMultiplier, kShift) + kOffset;
+        staged[row][4 * group + lane] =
+            std::max(kLower, std::min(kUpper, quantized));
+      }
+      assert(bench.Command(25, (row << 4) | group, lanes) == 0);
+    }
+  }
+  assert(bench.write_responses == before_stage && bench.memory == staged_memory);
+
+  bench.allow_writes = true;
+  bench.stall_writes = true;
+  assert(bench.Command(26, Bench::kBase + kOutput, 65) == 1);
+  bench.fail_write = true;
+  staged_memory[kOutput] = staged[0][0];
+  assert(bench.Command(26, Bench::kBase + kOutput, 64) == 1);
+  assert(bench.write_responses == before_stage + 1 && bench.memory == staged_memory);
+  bench.fail_write = false;
+  std::copy(staged[0].begin(), staged[0].end(), staged_memory.begin() + kOutput);
+  assert(bench.Command(26, Bench::kBase + kOutput, 64) == 0);
+  constexpr unsigned kTailAddress = 0x5063, kTailBytes = 15;
+  std::copy_n(staged[1].begin(), kTailBytes, staged_memory.begin() + kTailAddress);
+  assert(bench.Command(26, Bench::kBase + kTailAddress, (1 << 7) | kTailBytes) == 0);
+  assert(bench.write_responses == before_stage + 4 && bench.memory == staged_memory);
+  std::puts("PASS staged MAC output, row bursts, split error and retry");
+
+  // Compare equivalent MAC and requantization work with no bank reloads.
+  constexpr unsigned kCompareAddress = 0x6000;
+  bench.stall_writes = false;
+  unsigned start = bench.cycles;
+  unsigned responses = bench.write_responses;
+  for (unsigned group = 0; group < kGroups; ++group) {
+    assert(bench.Command(24, Bench::kBase + kCompareAddress + 4 * group, 4) == 0);
+  }
+  const unsigned separate_cycles = bench.cycles - start;
+  assert(bench.write_responses == responses + kGroups);
+  const auto separately_written = bench.memory;
+  std::fill_n(bench.memory.begin() + kCompareAddress, 64, 0x5a);
+
+  start = bench.cycles;
+  responses = bench.write_responses;
+  for (unsigned group = 0; group < kGroups; ++group) {
+    assert(bench.Command(25, group, 4) == 0);
+  }
+  assert(bench.Command(26, Bench::kBase + kCompareAddress, 64) == 0);
+  assert(bench.write_responses == responses + 1 && bench.memory == separately_written);
+  std::printf("Integrated MAC/writeback, 64 bytes: B %u -> 1, cycles %u -> %u\n",
+              kGroups, separate_cycles, bench.cycles - start);
 }
 
 int main() {

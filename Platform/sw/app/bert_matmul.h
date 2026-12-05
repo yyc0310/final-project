@@ -34,6 +34,13 @@ inline bool& FusedWritebackMode() {
 }
 #endif
 
+#if BERT_USE_NPU_ROW_WRITEBACK && defined(BERT_NPU_HOST_TEST)
+inline bool& RowWritebackMode() {
+  static bool enabled = false;
+  return enabled;
+}
+#endif
+
 inline void Clean(const void* data, size_t bytes) {
   const uintptr_t address = reinterpret_cast<uintptr_t>(data);
   for (uintptr_t line = address & ~(kCacheLine - 1);
@@ -104,7 +111,8 @@ inline bool ConfigureWriteback(const tflite::FullyConnectedParams& params,
 inline bool TryMatrix(const int8_t* a, const int8_t* b, int a_rows, int b_rows,
                       int depth, int a_offset, int b_offset,
                       const tflite::FullyConnectedParams& params,
-                      const int32_t* bias, int8_t* output) {
+                      const int32_t* bias, int8_t* output,
+                      bool allow_row_writeback = false) {
 #if BERT_USE_NPU && !defined(CFU_SOFTWARE_DEFINED) && \
     (defined(__riscv) || defined(BERT_NPU_HOST_TEST))
   if (depth < 4 || depth > kMaxDepth || a_rows <= 0 || b_rows <= 0 ||
@@ -136,43 +144,74 @@ inline bool TryMatrix(const int8_t* a, const int8_t* b, int a_rows, int b_rows,
         if (cfu_op0_hw(22, lane, 0)) return false;
       }
     }
-    for (int first = 0; first < b_rows; first += kLanes) {
-      const int lanes = std::min(kLanes, b_rows - first);
-      for (int lane = 0; lane < lanes; ++lane) {
-        const auto* row = DmaRow(b + (first + lane) * depth, depth,
-                                 direct_b, scratch);
-        if (cfu_op0_hw(18, row, lane)) return false;
-        if (writeback && bias && cfu_op0_hw(22, lane, bias[first + lane])) {
-          return false;
-        }
-      }
-      auto* output_row = output;
-      for (int i = 0; i < a_rows; ++i, output_row += b_rows) {
-        const auto* row = DmaRow(a + i * depth, depth, direct_a, scratch);
-        if (cfu_op0_hw(17, row, 0)) return false;
-        auto* dst = output_row + first;
-#if BERT_NPU_RUNTIME_WRITEBACK_MODE || BERT_USE_NPU_FUSED_WRITEBACK
-        if (fused_writeback) {
-          if (cfu_op0_hw(24, dst, lanes)) return false;
-          continue;
-        }
+#if BERT_USE_NPU_ROW_WRITEBACK
+#if defined(BERT_NPU_HOST_TEST)
+    allow_row_writeback = allow_row_writeback && RowWritebackMode();
 #endif
-        if (cfu_op0_hw(19, lanes - 1, 0)) return false;
-        if (writeback) {
-          if (cfu_op0_hw(23, dst, lanes)) return false;
-        } else {
-          for (int lane = 0; lane < lanes; ++lane) {
-            int32_t value = static_cast<int32_t>(cfu_op0_hw(20, lane, 0));
-            if (bias) value += bias[first + lane];
-            value = tflite::MultiplyByQuantizedMultiplier(
-                value, params.output_multiplier, params.output_shift);
-            value += params.output_offset;
-            value = std::max(params.quantized_activation_min,
-                             std::min(params.quantized_activation_max, value));
-            dst[lane] = static_cast<int8_t>(value);
+    const bool row_writeback = allow_row_writeback && writeback &&
+                               a_rows <= 128 && b_rows > kLanes;
+    const int stripe_width = row_writeback ? 64 : b_rows;
+#else
+    const int stripe_width = b_rows;
+#endif
+    for (int stripe_first = 0; stripe_first < b_rows;) {
+      const int stripe_bytes = std::min(stripe_width, b_rows - stripe_first);
+      const int stripe_end = stripe_first + stripe_bytes;
+      for (int first = stripe_first; first < stripe_end; first += kLanes) {
+        const int lanes = std::min(kLanes, b_rows - first);
+        for (int lane = 0; lane < lanes; ++lane) {
+          const auto* row = DmaRow(b + (first + lane) * depth, depth,
+                                   direct_b, scratch);
+          if (cfu_op0_hw(18, row, lane)) return false;
+          if (writeback && bias && cfu_op0_hw(22, lane, bias[first + lane])) {
+            return false;
+          }
+        }
+        auto* output_row = output;
+        for (int i = 0; i < a_rows; ++i, output_row += b_rows) {
+          const auto* row = DmaRow(a + i * depth, depth, direct_a, scratch);
+          if (cfu_op0_hw(17, row, 0)) return false;
+          auto* dst = output_row + first;
+#if BERT_USE_NPU_ROW_WRITEBACK
+          if (row_writeback) {
+            const uint32_t group = (first - stripe_first) / kLanes;
+            if (cfu_op0_hw(25, (uint32_t(i) << 4) | group, lanes)) return false;
+            continue;
+          }
+#endif
+#if BERT_NPU_RUNTIME_WRITEBACK_MODE || BERT_USE_NPU_FUSED_WRITEBACK
+          if (fused_writeback) {
+            if (cfu_op0_hw(24, dst, lanes)) return false;
+            continue;
+          }
+#endif
+          if (cfu_op0_hw(19, lanes - 1, 0)) return false;
+          if (writeback) {
+            if (cfu_op0_hw(23, dst, lanes)) return false;
+          } else {
+            for (int lane = 0; lane < lanes; ++lane) {
+              int32_t value = static_cast<int32_t>(cfu_op0_hw(20, lane, 0));
+              if (bias) value += bias[first + lane];
+              value = tflite::MultiplyByQuantizedMultiplier(
+                  value, params.output_multiplier, params.output_shift);
+              value += params.output_offset;
+              value = std::max(params.quantized_activation_min,
+                               std::min(params.quantized_activation_max, value));
+              dst[lane] = static_cast<int8_t>(value);
+            }
           }
         }
       }
+#if BERT_USE_NPU_ROW_WRITEBACK
+      if (row_writeback) {
+        auto* output_row = output;
+        for (int i = 0; i < a_rows; ++i, output_row += b_rows) {
+          if (cfu_op0_hw(26, output_row + stripe_first,
+                        (uint32_t(i) << 7) | stripe_bytes)) return false;
+        }
+      }
+#endif
+      stripe_first = stripe_end;
     }
     return true;
   }();
