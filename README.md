@@ -405,6 +405,23 @@ completed hardware-writeback matrices and no fallbacks.
 FullyConnected accounts for the largest increase against the release
 firmware. These operator totals include the complete driver call.
 
+A follow-up Arty A7 case-0 run used diagnostic copies of both drivers with
+the same 65 MHz bitstream. Both passed golden validation, with 50
+FullyConnected matrices, 9,345 B tiles, and 9,345 sampled first rows.
+
+| FullyConnected phase | v0.3 diagnostic cycles | Fused diagnostic cycles |
+| --- | ---: | ---: |
+| Matrix cache clean and invalidate, total | 11,347,240 | 11,360,656 |
+| B staging, bias, and DMA, all tiles | 11,293,826 | 11,310,901 |
+| A staging and DMA, sampled rows only | 2,375,645 | 2,375,292 |
+| MAC and writeback, sampled rows only | 2,337,460 | 2,181,051 |
+
+The fused path saved 16.74 cycles per sampled row in MAC and writeback.
+The other measured phases were within 0.16%. Instrumentation changed the
+ordering of the full FullyConnected totals, so the samples identify phase
+costs without explaining the uninstrumented regression. The uninstrumented
+`b` measurements remain the release performance reference.
+
 Build the standalone Arty A7 writeback smoke firmware with:
 
 ```sh
