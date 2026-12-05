@@ -15,6 +15,7 @@ MODEL_PROFILE ?= bert_stream_fe
 TENSOR_ARENA_SIZE ?= 8000000
 BERT_USE_NPU ?= 1
 BERT_USE_NPU_WRITEBACK ?= 1
+BERT_USE_NPU_FUSED_WRITEBACK ?= 0
 USE_SOFTWARE_CFU ?= 0
 # ------------------
 
@@ -79,7 +80,8 @@ COMMON_FLAGS := $(ARCH_FLAGS) -O3 -g -ffunction-sections -fdata-sections -fno-bu
 CFLAGS        := $(COMMON_FLAGS) -std=c11
 CXXFLAGS      := $(COMMON_FLAGS) -std=c++11 -fno-rtti -fno-exceptions -fpermissive
 CXXFLAGS      += -DBERT_USE_NPU=$(if $(filter 1,$(USE_SOFTWARE_CFU)),0,$(BERT_USE_NPU)) \
-                -DBERT_USE_NPU_WRITEBACK=$(BERT_USE_NPU_WRITEBACK)
+                -DBERT_USE_NPU_WRITEBACK=$(BERT_USE_NPU_WRITEBACK) \
+                -DBERT_USE_NPU_FUSED_WRITEBACK=$(BERT_USE_NPU_FUSED_WRITEBACK)
 APP_CXXFLAGS  := $(CXXFLAGS) $(DEFINES)
 LDFLAGS       := $(ARCH_FLAGS) -T $(LINKER_SCRIPT) -nostartfiles -Wl,--gc-sections -Wl,--no-relax
 LDLIBS        := -lm -lstdc++ -lc

@@ -292,6 +292,7 @@ The current baseline CFU commands use `funct3 = 0`:
 | 21, configure output (experimental) | Nonnegative quantized multiplier | Signed shift, output zero point, clamp minimum, clamp maximum in bytes 0–3 | Status |
 | 22, set output bias (experimental) | B bank index, 0–3 | Signed INT32 bias | Status |
 | 23, write output (experimental) | DDR destination byte address | Number of output bytes, 1–4 within the last dot's active bank count | Status after the final write response |
+| 24, dot and write output (experimental) | DDR destination byte address | Number of banks and output bytes, 1–4 | Status after the final write response |
 
 Status 0 indicates success and status 1 indicates a rejected command or DMA
 failure. Load the active B banks first, then load each A row and compute its
@@ -305,6 +306,26 @@ zero bias for BatchMatMul. Prepare input and destination cache lines before
 DMA and invalidate the destination after completion when reading it on the
 CPU. A failed write can leave a partially written destination. Command 20
 continues to expose the original accumulator.
+
+Command 24 replaces the `19` and `23` pair. Configure quantization and bias,
+load the input vectors, then issue 24. The MAC pipeline drains before
+post-processing consumes its sums. Command 20 can inspect the accumulators
+after a fused command, including after an AXI write error. Enable the fused
+driver with `BERT_USE_NPU_FUSED_WRITEBACK=1` in a separate firmware build
+directory. The default remains the separate-command driver for use with
+older bitstreams.
+
+The Verilator integration test compares both paths for one to four banks.
+With four banks and a fixed AXI responder, the fused path takes 54 instead
+of 56 cycles for an aligned destination, and 60 instead of 62 cycles for
+a 4 KiB split.
+
+On the same Arty A7-100T bitstream at 65 MHz, both driver variants passed
+all five public cases in menu `t`, each with 178 hardware-writeback
+matrices and zero fallbacks per case. The fused firmware took
+16,927,394,946 cycles (260.421 s) versus 16,848,898,155 cycles (259.214 s)
+for the separate-command firmware, a 0.466% increase. Integrated
+post-route timing passed with WNS +0.173 ns and WHS +0.014 ns.
 
 Build the standalone Arty A7 writeback smoke firmware with:
 

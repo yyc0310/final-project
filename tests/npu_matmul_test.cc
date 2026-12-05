@@ -45,8 +45,10 @@ class Bench {
   Fault fault = None;
   unsigned bursts = 0;
   bool allow_writes = false;
+  bool stall_writes = true;
   bool fail_write = false;
   unsigned write_responses = 0;
+  unsigned cycles = 0;
 
  private:
   unsigned address = 0, left = 0;
@@ -59,9 +61,10 @@ class Bench {
   bool write_last = false;
 
   void Tick() {
+    ++cycles;
     npu.clk = 0;
-    npu.M_AXI_AWREADY = allow_writes && random() % 3 != 0;
-    npu.M_AXI_WREADY = allow_writes && random() % 3 != 0;
+    npu.M_AXI_AWREADY = allow_writes && (!stall_writes || random() % 3 != 0);
+    npu.M_AXI_WREADY = allow_writes && (!stall_writes || random() % 3 != 0);
     npu.M_AXI_BVALID = response_delay == 1;
     npu.M_AXI_BRESP = fail_write ? 2 : 0;
     npu.M_AXI_ARREADY = !left && random() % 3 != 0;
@@ -185,6 +188,54 @@ void CheckOutputWrite() {
   assert(bench.Command(23, Bench::kBase + kOutput, 4) == 1);
   assert(bench.write_responses == 3);
   std::puts("PASS integrated SIMD-to-DDR quantized output, error and retry");
+
+  assert(bench.Command(24, Bench::kBase + kOutput, 4) == 1);
+  assert(bench.Command(21, kMultiplier, params) == 0);
+  assert(bench.Command(24, Bench::kBase + kOutput, 0) == 1);
+  assert(bench.Command(24, Bench::kBase + kOutput, 5) == 1);
+  assert(bench.write_responses == 3);
+
+  bench.stall_writes = false;
+  for (unsigned addr : {0x4000u, kOutput}) {
+    for (unsigned lanes = 1; lanes <= 4; ++lanes) {
+      auto initial = bench.memory;
+      std::fill_n(initial.begin() + addr, lanes, 0x5a);
+      auto expected_fused = initial;
+      std::copy_n(expected.begin(), lanes, expected_fused.begin() + addr);
+      bench.memory = initial;
+      unsigned start = bench.cycles;
+      assert(bench.Command(19, lanes - 1, 0) == 0);
+      assert(bench.Command(23, Bench::kBase + addr, lanes) == 0);
+      const unsigned separate = bench.cycles - start;
+      assert(bench.memory == expected_fused);
+      bench.memory = initial;
+      start = bench.cycles;
+      assert(bench.Command(24, Bench::kBase + addr, lanes) == 0);
+      const unsigned fused = bench.cycles - start;
+      assert(fused + 2 == separate && bench.memory == expected_fused);
+      if (lanes == 4) {
+        std::printf("Fused MAC/writeback at offset 0x%x: %u -> %u cycles\n",
+                    addr, separate, fused);
+      }
+      for (unsigned bank = 0; bank < lanes; ++bank) {
+        assert(bench.Command(20, bank, 0) == uint32_t(sums[bank]));
+      }
+    }
+  }
+
+  bench.memory[kOutput] = 0x5a;
+  auto expected_failed = bench.memory;
+  expected_failed[kOutput] = expected[0];
+  const unsigned before_error = bench.write_responses;
+  bench.fail_write = true;
+  assert(bench.Command(24, Bench::kBase + kOutput, 4) == 1);
+  assert(bench.write_responses == before_error + 1);
+  assert(bench.memory == expected_failed);
+  assert(bench.Command(20, 0, 0) == uint32_t(sums[0]));
+  bench.fail_write = false;
+  assert(bench.Command(24, Bench::kBase + kOutput, 4) == 0);
+  assert(bench.write_responses == before_error + 3);
+  std::puts("PASS fused output for 1-4 banks, split writes and error retry");
 }
 
 int main() {

@@ -104,6 +104,12 @@ uint32_t software_cfu_raw(uint32_t funct3, uint32_t command, CfuWord x,
       }
       return 0;
     }
+    case 24:
+      if (!quant_valid || depth <= 0 || y == 0 || y > bert_accel::kLanes) {
+        return 1;
+      }
+      software_cfu_raw(0, 19, y - 1, 0);
+      return software_cfu_raw(0, 23, x, y);
     default:
       assert(false && "unknown NPU command");
       return 1;

@@ -65,7 +65,8 @@ module NPU (
     output M_AXI_RREADY
 );
     // CUSTOM-0 funct3=0: 5 scalar add, 16 configure, 17 load A, 18 load B,
-    // 19 dot, 20 read sum, 21 configure output, 22 set bank bias, 23 write.
+    // 19 dot, 20 read sum, 21 configure output, 22 set bank bias, 23 write,
+    // 24 dot and write.
     localparam [3:0] IDLE = 0, REPLY = 1, BURST = 2, ADDRESS = 3,
                      READ = 4, DRAIN = 5, MAC = 6,
                      WRITE_START = 7, WRITE_STREAM = 8;
@@ -84,7 +85,7 @@ module NPU (
     reg [31:0] a_word;
     (* ram_style = "block" *) reg [31:0] a_mem [0:1023];
     wire [31:0] sums [0:3];
-    reg result_valid, quant_valid;
+    reg result_valid, quant_valid, dot_writeback;
     reg [31:0] output_multiplier, output_params;
     reg [31:0] output_bias [0:3];
     reg [31:0] write_addr;
@@ -96,6 +97,10 @@ module NPU (
     wire write_start_ready, write_done, write_error;
     wire [31:0] write_awaddr, write_wdata;
     wire write_awvalid, write_wvalid, write_wlast;
+    wire fused_dot = funct7_i == 32'd24;
+    wire [1:0] requested_bank = fused_dot ? rs2_i[1:0] - 2'd1 : rs1_i[1:0];
+    wire valid_dot_request = words != 0 &&
+        (fused_dot ? quant_valid && rs2_i >= 1 && rs2_i <= 4 : rs1_i <= 3);
 
     npu_quantized_postprocess postprocess (
         .clk(clk), .rst_n(rst_n && state == WRITE_STREAM),
@@ -186,7 +191,7 @@ module NPU (
                           $signed({product[3][17], product[3]});
             end
             if (state == IDLE && NPU_start && funct3_i == 4'd0 &&
-                funct7_i == 32'd19)
+                (funct7_i == 32'd19 || fused_dot) && valid_dot_request)
                 accumulator <= 0;
             else if (reduce_valid && enabled)
                 accumulator <= accumulator + {{13{pair01[18]}}, pair01} +
@@ -227,6 +232,7 @@ module NPU (
             read_mask <= 0;
             result_valid <= 0;
             quant_valid <= 0;
+            dot_writeback <= 0;
             output_multiplier <= 0;
             output_params <= 0;
             write_addr <= 0;
@@ -278,13 +284,19 @@ module NPU (
                                     state <= BURST;
                                 end
                             end
-                            19: begin
-                                if (words == 0 || rs1_i > 3)
+                            19, 24: begin
+                                if (!valid_dot_request)
                                     NPU_out <= 1;
                                 else begin
-                                    last_bank <= rs1_i[1:0];
+                                    last_bank <= requested_bank;
                                     issue_index <= 0;
                                     result_valid <= 0;
+                                    dot_writeback <= fused_dot;
+                                    if (fused_dot) begin
+                                        write_addr <= rs1_i;
+                                        write_count <= rs2_i[2:0];
+                                        write_index <= 0;
+                                    end
                                     state <= MAC;
                                 end
                             end
@@ -347,7 +359,7 @@ module NPU (
                 MAC: if (!issuing && !read_valid && !product_valid &&
                          !reduce_valid) begin
                     result_valid <= 1;
-                    state <= REPLY;
+                    state <= dot_writeback ? WRITE_START : REPLY;
                 end
                 WRITE_START: if (write_start_ready) state <= WRITE_STREAM;
                 WRITE_STREAM: begin
