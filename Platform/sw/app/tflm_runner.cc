@@ -134,6 +134,10 @@ void RunInference(bool one_sample, bool profile = false) {
     model_io_prepare_input(input_1, sample_index);
 
     printf("Running inference...\n");
+#if BERT_NPU_RUNTIME_WRITEBACK_MODE
+    printf("NPU writeback mode: %s\n",
+           bert_accel::FusedWritebackMode() ? "fused" : "separate");
+#endif
     bert_accel::WritebackCounters() = {};
     uint64_t start_cycles = perf_get_mcycle64();
     TfLiteStatus status = interpreter.Invoke();

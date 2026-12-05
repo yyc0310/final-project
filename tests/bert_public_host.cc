@@ -30,7 +30,7 @@ int32_t output_multiplier;
 int output_shift, output_offset, output_min, output_max;
 bool quant_valid;
 int fail_writeback_after = -1;
-uint64_t dots;
+uint64_t dots, fused_commands;
 alignas(16) uint8_t arena[8000000];
 
 int SignedOffset(uint32_t value) {
@@ -108,6 +108,7 @@ uint32_t software_cfu_raw(uint32_t funct3, uint32_t command, CfuWord x,
       if (!quant_valid || depth <= 0 || y == 0 || y > bert_accel::kLanes) {
         return 1;
       }
+      ++fused_commands;
       software_cfu_raw(0, 19, y - 1, 0);
       return software_cfu_raw(0, 23, x, y);
     default:
@@ -140,16 +141,22 @@ int main(int argc, char** argv) {
   fc_params.output_multiplier = 1 << 30;
   fc_params.quantized_activation_min = -128;
   fc_params.quantized_activation_max = 127;
-  fail_writeback_after = 1;
-  bert_accel::WritebackCounters() = {};
-  tflite::reference_integer_ops::FullyConnected(
-      fc_params, tflite::RuntimeShape(2, input_dims), fc_input,
-      tflite::RuntimeShape(2, filter_dims), rhs, tflite::RuntimeShape(1),
-      fc_bias, tflite::RuntimeShape(2, output_dims), fc_output);
-  assert(fail_writeback_after == 0);
-  assert(bert_accel::WritebackCounters().failed == 1);
-  assert(fc_output[0] == 11 && fc_output[1] == -9);
-  fail_writeback_after = -1;
+  for (bool fused : {false, true}) {
+    bert_accel::FusedWritebackMode() = fused;
+    fc_output[0] = fc_output[1] = 91;
+    const uint64_t before = fused_commands;
+    fail_writeback_after = 1;
+    bert_accel::WritebackCounters() = {};
+    tflite::reference_integer_ops::FullyConnected(
+        fc_params, tflite::RuntimeShape(2, input_dims), fc_input,
+        tflite::RuntimeShape(2, filter_dims), rhs, tflite::RuntimeShape(1),
+        fc_bias, tflite::RuntimeShape(2, output_dims), fc_output);
+    assert(fail_writeback_after == 0);
+    assert(fused_commands - before == (fused ? 2u : 0u));
+    assert(bert_accel::WritebackCounters().failed == 1);
+    assert(fc_output[0] == 11 && fc_output[1] == -9);
+    fail_writeback_after = -1;
+  }
 
   std::ifstream input(argv[1], std::ios::binary);
   const std::vector<uint8_t> bytes((std::istreambuf_iterator<char>(input)), {});
@@ -163,27 +170,32 @@ int main(int argc, char** argv) {
 
   const size_t count = model_io_sample_count();
   assert(count == sizeof(public_golden_output) / sizeof(public_golden_output[0]));
-  for (size_t sample = 0; sample < count; ++sample) {
-    model_io_prepare_input(interpreter.input(0), sample);
-    model_io_prepare_input(interpreter.input(1), sample);
-    const uint64_t before = dots;
-    bert_accel::WritebackCounters() = {};
-    if (interpreter.Invoke() != kTfLiteOk) return 4;
-    const auto* output = interpreter.output(0);
-    if (output->type != kTfLiteFloat32 || output->bytes != 2 * sizeof(float)) return 5;
-    for (int i = 0; i < 2; ++i) {
-      const float delta = std::fabs(output->data.f[i] - public_golden_output[sample][i]);
-      std::printf("Test %zu output %d: %.8f expected %.8f delta %.8f\n",
-                  sample, i, output->data.f[i], public_golden_output[sample][i], delta);
-      if (!(delta <= 1e-4f)) return 5;
+  for (bool fused : {false, true}) {
+    bert_accel::FusedWritebackMode() = fused;
+    for (size_t sample = 0; sample < count; ++sample) {
+      model_io_prepare_input(interpreter.input(0), sample);
+      model_io_prepare_input(interpreter.input(1), sample);
+      const uint64_t before = dots;
+      const uint64_t fused_before = fused_commands;
+      bert_accel::WritebackCounters() = {};
+      if (interpreter.Invoke() != kTfLiteOk) return 4;
+      const auto* output = interpreter.output(0);
+      if (output->type != kTfLiteFloat32 || output->bytes != 2 * sizeof(float)) return 5;
+      for (int i = 0; i < 2; ++i) {
+        const float delta = std::fabs(output->data.f[i] - public_golden_output[sample][i]);
+        std::printf("Test %zu output %d: %.8f expected %.8f delta %.8f\n",
+                    sample, i, output->data.f[i], public_golden_output[sample][i], delta);
+        if (!(delta <= 1e-4f)) return 5;
+      }
+      std::printf("PASS public_test_%zu (%llu NPU dot products)\n", sample,
+                  static_cast<unsigned long long>(dots - before));
+      if (dots == before || (fused_commands > fused_before) != fused) return 6;
+      const auto writeback = bert_accel::WritebackCounters();
+      std::printf("NPU writeback matrices: %u complete, %u fallback\n",
+                  writeback.completed, writeback.failed);
+      if (writeback.completed == 0 || writeback.failed != 0) return 7;
     }
-    std::printf("PASS public_test_%zu (%llu NPU dot products)\n", sample,
-                static_cast<unsigned long long>(dots - before));
-    if (dots == before) return 6;
-    const auto writeback = bert_accel::WritebackCounters();
-    std::printf("NPU writeback matrices: %u complete, %u fallback\n",
-                writeback.completed, writeback.failed);
-    if (writeback.completed == 0 || writeback.failed != 0) return 7;
+    std::printf("PASS %zu/%zu public cases through host NPU command model (%s)\n",
+                count, count, fused ? "fused" : "separate");
   }
-  std::printf("PASS %zu/%zu public cases through host NPU command model\n", count, count);
 }

@@ -362,6 +362,32 @@ make -C Platform/sw all MODEL_FILE= MODEL_PROFILE= \
   ALL_APP_CC_SRCS="$PWD/tests/npu_fused_writeback_bench.cc"
 ```
 
+To compare both paths in one model firmware, enable the UART switch in a
+separate build directory:
+
+```sh
+make -C Platform/sw -j4 all \
+  BUILD_DIR="$PWD/Platform/build/runtime-writeback-ab/firmware" \
+  BERT_NPU_RUNTIME_WRITEBACK_MODE=1
+```
+
+On a bitstream with command 24, menu `w` toggles the writeback mode. The
+firmware starts in separate-command mode. Menu `b` reports the selected
+mode, golden status, writeback counts, and case 0 inference cycles.
+
+The same-firmware Arty A7 test used one 65 MHz bitstream and a single
+boot, alternating the order over three pairs. All six case 0 runs passed
+with 178 hardware-writeback matrices and no fallbacks.
+
+| Runtime mode | Median cycles | Min–max cycles |
+| --- | ---: | ---: |
+| Separate commands | 3,398,528,783 | 3,398,528,719–3,398,529,872 |
+| Fused command | 3,378,302,283 | 3,378,302,283–3,378,303,025 |
+
+Fusion saved 20,226,500 cycles (0.595%) within the diagnostic firmware.
+The board comparison covers case 0. The fused diagnostic firmware's
+median remained above the v0.3 release firmware's case 0 median.
+
 Build the standalone Arty A7 writeback smoke firmware with:
 
 ```sh

@@ -27,6 +27,13 @@ inline WritebackStats& WritebackCounters() {
   return counters;
 }
 
+#if BERT_NPU_RUNTIME_WRITEBACK_MODE
+inline bool& FusedWritebackMode() {
+  static bool fused = false;
+  return fused;
+}
+#endif
+
 inline void Clean(const void* data, size_t bytes) {
   const uintptr_t address = reinterpret_cast<uintptr_t>(data);
   for (uintptr_t line = address & ~(kCacheLine - 1);
@@ -118,6 +125,11 @@ inline bool TryMatrix(const int8_t* a, const int8_t* b, int a_rows, int b_rows,
 
   const size_t output_bytes = static_cast<size_t>(a_rows) * b_rows;
   const bool writeback = ConfigureWriteback(params, output, output_bytes);
+#if BERT_NPU_RUNTIME_WRITEBACK_MODE
+  const bool fused_writeback = writeback && FusedWritebackMode();
+#elif BERT_USE_NPU_FUSED_WRITEBACK
+  const bool fused_writeback = writeback;
+#endif
   const bool complete = [&]() {
     if (writeback && !bias) {
       for (int lane = 0; lane < kLanes; ++lane) {
@@ -139,8 +151,8 @@ inline bool TryMatrix(const int8_t* a, const int8_t* b, int a_rows, int b_rows,
         const auto* row = DmaRow(a + i * depth, depth, direct_a, scratch);
         if (cfu_op0_hw(17, row, 0)) return false;
         auto* dst = output_row + first;
-#if BERT_USE_NPU_FUSED_WRITEBACK
-        if (writeback) {
+#if BERT_NPU_RUNTIME_WRITEBACK_MODE || BERT_USE_NPU_FUSED_WRITEBACK
+        if (fused_writeback) {
           if (cfu_op0_hw(24, dst, lanes)) return false;
           continue;
         }
