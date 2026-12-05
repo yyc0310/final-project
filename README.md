@@ -341,6 +341,27 @@ hardware-writeback matrices and no fallbacks per run.
 Fusion still added 14,609,471 cycles (0.434%) in this comparison. The default
 driver remains the separate-command path.
 
+The same-firmware microbenchmark keeps the inputs, quantization parameters,
+and output address fixed. It alternates the order of the two paths across
+eight pairs of 1,024 groups for each placement and checks the DDR output
+and neighboring bytes after every timed block. The 65 MHz Arty A7 run gave
+the following median cycles per four-output group.
+
+| Destination | Separate commands | Fused command | Cycles saved |
+| --- | ---: | ---: | ---: |
+| Word-aligned | 60.05 | 55.04 | 5.01 |
+| Across 4 KiB | 93.15 | 88.10 | 5.04 |
+
+Matrix staging, output cache maintenance, and golden checks are outside the
+timed loop. Build this firmware separately and load it on a bitstream that
+supports command 24.
+
+```sh
+make -C Platform/sw all MODEL_FILE= MODEL_PROFILE= \
+  BUILD_DIR="$PWD/Platform/build/fused-writeback-bench" \
+  ALL_APP_CC_SRCS="$PWD/tests/npu_fused_writeback_bench.cc"
+```
+
 Build the standalone Arty A7 writeback smoke firmware with:
 
 ```sh
