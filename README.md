@@ -327,6 +327,20 @@ matrices and zero fallbacks per case. The fused firmware took
 for the separate-command firmware, a 0.466% increase. Integrated
 post-route timing passed with WNS +0.173 ns and WHS +0.014 ns.
 
+The follow-up driver advances the output row pointer by its stride, removing
+the per-row output-address multiply from the fused FullyConnected loop.
+On the same 65 MHz bitstream, three unprofiled runs of public case 0 per
+firmware gave the following results. All six runs passed, with 178 completed
+hardware-writeback matrices and no fallbacks per run.
+
+| Driver path | Median cycles | Min–max cycles |
+| --- | ---: | ---: |
+| Separate commands | 3,363,916,047 | 3,363,915,964–3,363,916,263 |
+| Fused command | 3,378,525,518 | 3,378,524,992–3,378,525,990 |
+
+Fusion still added 14,609,471 cycles (0.434%) in this comparison. The default
+driver remains the separate-command path.
+
 Build the standalone Arty A7 writeback smoke firmware with:
 
 ```sh

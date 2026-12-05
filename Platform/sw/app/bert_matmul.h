@@ -134,10 +134,11 @@ inline bool TryMatrix(const int8_t* a, const int8_t* b, int a_rows, int b_rows,
           return false;
         }
       }
-      for (int i = 0; i < a_rows; ++i) {
+      auto* output_row = output;
+      for (int i = 0; i < a_rows; ++i, output_row += b_rows) {
         const auto* row = DmaRow(a + i * depth, depth, direct_a, scratch);
         if (cfu_op0_hw(17, row, 0)) return false;
-        auto* dst = output + static_cast<size_t>(i) * b_rows + first;
+        auto* dst = output_row + first;
 #if BERT_USE_NPU_FUSED_WRITEBACK
         if (writeback) {
           if (cfu_op0_hw(24, dst, lanes)) return false;
