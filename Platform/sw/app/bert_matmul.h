@@ -34,7 +34,7 @@ inline bool& FusedWritebackMode() {
 }
 #endif
 
-#if BERT_USE_NPU_ROW_WRITEBACK && defined(BERT_NPU_HOST_TEST)
+#if BERT_USE_NPU_ROW_WRITEBACK && (BERT_NPU_RUNTIME_ROW_WRITEBACK || defined(BERT_NPU_HOST_TEST))
 inline bool& RowWritebackMode() {
   static bool enabled = false;
   return enabled;
@@ -145,7 +145,7 @@ inline bool TryMatrix(const int8_t* a, const int8_t* b, int a_rows, int b_rows,
       }
     }
 #if BERT_USE_NPU_ROW_WRITEBACK
-#if defined(BERT_NPU_HOST_TEST)
+#if BERT_NPU_RUNTIME_ROW_WRITEBACK || defined(BERT_NPU_HOST_TEST)
     allow_row_writeback = allow_row_writeback && RowWritebackMode();
 #endif
     const bool row_writeback = allow_row_writeback && writeback &&

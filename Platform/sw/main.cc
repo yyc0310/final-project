@@ -7,7 +7,7 @@
 
 #ifdef TFLM_MODEL_ENABLED
 #include "tflm_runner.h"
-#if BERT_NPU_RUNTIME_WRITEBACK_MODE
+#if BERT_NPU_RUNTIME_WRITEBACK_MODE || (BERT_USE_NPU_ROW_WRITEBACK && BERT_NPU_RUNTIME_ROW_WRITEBACK)
 #include "bert_matmul.h"
 #endif
 
@@ -23,6 +23,14 @@ void toggle_writeback_mode() {
   bool& fused = bert_accel::FusedWritebackMode();
   fused = !fused;
   printf("NPU writeback mode: %s\n", fused ? "fused" : "separate");
+}
+#endif
+
+#if defined(TFLM_MODEL_ENABLED) && BERT_USE_NPU_ROW_WRITEBACK && BERT_NPU_RUNTIME_ROW_WRITEBACK
+void toggle_row_writeback_mode() {
+  bool& enabled = bert_accel::RowWritebackMode();
+  enabled = !enabled;
+  printf("FullyConnected writeback mode: %s\n", enabled ? "row" : "group");
 }
 #endif
 
@@ -51,6 +59,10 @@ const MenuItem kMainItems[] = {
     MENU_ITEM('w', "Toggle separate/fused NPU writeback", toggle_writeback_mode),
 #endif
 #endif
+#if defined(TFLM_MODEL_ENABLED) && BERT_USE_NPU_ROW_WRITEBACK && BERT_NPU_RUNTIME_ROW_WRITEBACK
+    MENU_ITEM('r', "Toggle FullyConnected group/row writeback",
+              toggle_row_writeback_mode),
+#endif
     MENU_ITEM('p', "Performance counter tests", perf_test_menu),
     MENU_ITEM('i', "System info", do_system_info),
     MENU_SENTINEL,
@@ -68,6 +80,9 @@ int main(void) {
 #if defined(TFLM_MODEL_ENABLED) && BERT_NPU_RUNTIME_WRITEBACK_MODE
   // The mode flag can land in .sbss outside crt0's cleared .bss range.
   bert_accel::FusedWritebackMode() = false;
+#endif
+#if defined(TFLM_MODEL_ENABLED) && BERT_USE_NPU_ROW_WRITEBACK && BERT_NPU_RUNTIME_ROW_WRITEBACK
+  bert_accel::RowWritebackMode() = false;
 #endif
   menu_run(&kMainMenu);
   return 0;

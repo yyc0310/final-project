@@ -138,6 +138,10 @@ void RunInference(bool one_sample, bool profile = false) {
     printf("NPU writeback mode: %s\n",
            bert_accel::FusedWritebackMode() ? "fused" : "separate");
 #endif
+#if BERT_USE_NPU_ROW_WRITEBACK && BERT_NPU_RUNTIME_ROW_WRITEBACK
+    printf("FullyConnected writeback mode: %s\n",
+           bert_accel::RowWritebackMode() ? "row" : "group");
+#endif
     bert_accel::WritebackCounters() = {};
     uint64_t start_cycles = perf_get_mcycle64();
     TfLiteStatus status = interpreter.Invoke();

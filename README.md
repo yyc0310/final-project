@@ -510,6 +510,48 @@ fixtures. Each version uses its own firmware and bitstream.
 
 Total inference time at 65 MHz was 257.544 s, compared with 259.117 s for v0.3.
 
+#### Same-firmware row writeback A/B
+
+Use the v0.4 Arty A7 bitstream with the diagnostic firmware below.
+
+```sh
+make -C Platform/sw -j4 all \
+  BUILD_DIR="$PWD/Platform/build/row-writeback-ab/firmware" \
+  BERT_USE_NPU_ROW_WRITEBACK=1 BERT_NPU_RUNTIME_ROW_WRITEBACK=1
+```
+
+The UART menu starts in `group` mode. Enter `r` to toggle between
+individual four-output groups and row writes of up to 64 bytes for
+eligible FullyConnected layers. Run `b` five times per mode, alternating
+the order within consecutive pairs. Compare the median and range of
+inference cycles. If the row range is below the group range, run `t` in
+each mode and verify all five golden outputs and the summed cycle counts.
+
+At 65 MHz all ten case-0 runs passed with 178 hardware-writeback
+matrices and zero fallbacks per run.
+
+| Mode | Median cycles | Min cycles | Max cycles |
+| --- | ---: | ---: | ---: |
+| group | 3,389,023,415 | 3,389,023,211 | 3,389,024,119 |
+| row | 3,345,686,579 | 3,345,685,064 | 3,345,686,875 |
+
+Row writeback reduced the case-0 median by 1.279%.
+
+Both modes then passed all five public cases with 178 hardware-writeback
+matrices and zero fallbacks per case. The per-case cycles sum to the UART
+total in each mode.
+
+| Public case | Group cycles | Row cycles |
+| --- | ---: | ---: |
+| 0 | 3,389,024,211 | 3,345,686,835 |
+| 1 | 3,389,517,458 | 3,346,181,019 |
+| 2 | 3,388,105,763 | 3,344,768,772 |
+| 3 | 3,386,698,086 | 3,343,360,728 |
+| 4 | 3,386,630,010 | 3,343,291,394 |
+| **Total** | 16,939,975,528 | 16,723,288,748 |
+
+At 65 MHz, the total fell from 260.615 s to 257.281 s (1.279%).
+
 #### Arty A7 writeback smoke test
 
 Build the standalone Arty A7 writeback smoke firmware with:
