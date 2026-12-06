@@ -460,17 +460,12 @@ integrated build.
 
 #### FullyConnected row writeback integration
 
-Use the matching NPU bitstream with this experimental firmware.
-
-```sh
-make -C Platform/sw -j4 all \
-  BUILD_DIR="$PWD/Platform/build/row-writeback-system/firmware" \
-  BERT_USE_NPU_ROW_WRITEBACK=1
-```
-
-The default firmware uses the existing writeback commands. The
-experimental path applies to FullyConnected matrices with at most 128
-input rows and more than four output columns.
+The default firmware enables row writeback for eligible FullyConnected
+matrices. It uses the NPU bitstream with commands 25 and 26. The driver
+uses the grouped path for matrices outside the row buffer limits of
+128 input rows and for results with four or fewer columns. To build
+firmware for an older bitstream, set `BERT_USE_NPU_ROW_WRITEBACK=0` and
+use a separate build directory.
 
 Command 25 runs MAC and requantization and stages one packed group at
 `(row << 4) | group`. The driver fills all groups of the active stripe
@@ -509,6 +504,23 @@ fixtures. Each version uses its own firmware and bitstream.
 | **Total** | 16,842,599,104 | 16,740,353,936 | -0.607% |
 
 Total inference time at 65 MHz was 257.544 s, compared with 259.117 s for v0.3.
+
+#### Default row writeback release validation
+
+The default firmware passed all five public cases with UART `t` using
+the previously validated v0.4 Arty A7 bitstream at 65 MHz. Each case
+reported 178 completed hardware-writeback matrices and zero fallbacks.
+
+| Public case | Cycles |
+| --- | ---: |
+| 0 | 3,349,351,398 |
+| 1 | 3,349,832,728 |
+| 2 | 3,348,419,442 |
+| 3 | 3,346,999,336 |
+| 4 | 3,346,708,565 |
+| **Total** | 16,741,311,469 |
+
+The total was 257.559 seconds. The bitstream post-route WNS was +0.178 ns and WHS was +0.010 ns.
 
 #### Same-firmware row writeback A/B
 

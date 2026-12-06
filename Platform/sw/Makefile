@@ -16,7 +16,7 @@ TENSOR_ARENA_SIZE ?= 8000000
 BERT_USE_NPU ?= 1
 BERT_USE_NPU_WRITEBACK ?= 1
 BERT_USE_NPU_FUSED_WRITEBACK ?= 0
-BERT_USE_NPU_ROW_WRITEBACK ?= 0
+BERT_USE_NPU_ROW_WRITEBACK ?= 1
 BERT_NPU_RUNTIME_WRITEBACK_MODE ?= 0
 BERT_NPU_RUNTIME_ROW_WRITEBACK ?= 0
 USE_SOFTWARE_CFU ?= 0
@@ -52,6 +52,7 @@ TFLM_SRC_STAMP := $(BUILD_DIR)/tflm_src.stamp
 TFLM_PATCH_DIR := tflm_patches
 TFLM_PATCH_FILES := $(shell find $(TFLM_PATCH_DIR) -type f 2>/dev/null)
 TFLM_PATCH_STAMP := $(BUILD_DIR)/tflm_patch.stamp
+ROW_WRITEBACK_CONFIG := $(BUILD_DIR)/row_writeback.flags
 APP_SRC_DIR := app
 PROJECT_SRC_DIR := project
 RUNTIME_DIR := runtime
@@ -274,7 +275,12 @@ $(STARTUP_OBJ): $(STARTUP_SRC)
 	$(CC) $(ARCH_FLAGS) -c $< -o $@
 
 ifeq ($(TFLM_MODEL_ENABLED),1)
-$(APP_CC_OBJS) $(TFLM_OBJS): $(TFLM_PATCH_STAMP)
+$(APP_CC_OBJS) $(TFLM_OBJS): $(TFLM_PATCH_STAMP) $(ROW_WRITEBACK_CONFIG)
+
+$(ROW_WRITEBACK_CONFIG): FORCE
+	@$(MKDIR) $(dir $@)
+	@printf '%s %s\n' '$(BERT_USE_NPU_ROW_WRITEBACK)' '$(BERT_NPU_RUNTIME_ROW_WRITEBACK)' > "$@.tmp"
+	@if cmp -s "$@.tmp" "$@"; then rm -f "$@.tmp"; else mv -f "$@.tmp" "$@"; fi
 endif
 $(APP_CC_OBJS): FORCE
 
