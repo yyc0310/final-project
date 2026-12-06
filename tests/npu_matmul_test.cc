@@ -295,10 +295,33 @@ void CheckOutputWrite() {
   for (unsigned group = 0; group < kGroups; ++group) {
     assert(bench.Command(25, group, 4) == 0);
   }
+  const unsigned flush_start = bench.cycles;
   assert(bench.Command(26, Bench::kBase + kCompareAddress, 64) == 0);
   assert(bench.write_responses == responses + 1 && bench.memory == separately_written);
   std::printf("Integrated MAC/writeback, 64 bytes: B %u -> 1, cycles %u -> %u\n",
               kGroups, separate_cycles, bench.cycles - start);
+  std::printf("Aligned 64-byte row flush: %u cycles\n", bench.cycles - flush_start);
+
+  // Sweep all lengths, including partial final words and splits at 4 KiB.
+  // Leave the payload distinct across groups so a stale BRAM read is visible.
+  bench.stall_writes = true;
+  // The comparison above reused row 0. Restore the distinct test row.
+  for (unsigned group = 0; group < kGroups; ++group) {
+    for (unsigned lane = 0; lane < 4; ++lane) {
+      const int bias = 16 * int(group) - 21 * int(lane);
+      assert(bench.Command(22, lane, bias) == 0);
+    }
+    assert(bench.Command(25, group, 4) == 0);
+  }
+  for (unsigned bytes = 1; bytes <= 64; ++bytes) {
+    const unsigned addr = bytes % 2 ? 0x6fff : 0x7100;
+    auto expected_flush = bench.memory;
+    std::fill_n(bench.memory.begin() + addr, bytes, 0x5a);
+    std::copy_n(staged[0].begin(), bytes, expected_flush.begin() + addr);
+    assert(bench.Command(26, Bench::kBase + addr, bytes) == 0);
+    assert(bench.memory == expected_flush);
+  }
+  std::puts("PASS all staged row lengths (1-64 bytes) with AXI stalls");
 }
 
 int main() {

@@ -505,6 +505,34 @@ fixtures. Each version uses its own firmware and bitstream.
 
 Total inference time at 65 MHz was 257.544 s, compared with 259.117 s for v0.3.
 
+#### BRAM read lookahead
+
+The staged row path requests the next BRAM word on the same clock edge
+that accepts the current word's last byte. The BRAM output register
+holds the current word while the AXI writer stalls. No extra data
+register is needed.
+
+The same Verilator AXI responder measured the aligned 64-byte row flush
+at 104 cycles before the change and 89 cycles with lookahead. Including
+the sixteen MAC and requantization commands with preloaded operands,
+the same test took 856 and 841 cycles, respectively. The RTL regression
+checks all row lengths from 1 to 64 bytes with stalls and verifies
+split writes, response errors, retry, and neighboring bytes.
+
+The prefetch bitstream passed post-route timing at 65 MHz with WNS
++0.083 ns and WHS +0.017 ns. The case-0 board comparison used the same
+v0.6 release firmware on both bitstreams and three runs per bitstream.
+
+| Bitstream | Case-0 median cycles | Min cycles | Max cycles |
+| --- | ---: | ---: | ---: |
+| v0.6 | 3,349,348,404 | 3,349,347,648 | 3,349,349,890 |
+| BRAM lookahead | 3,348,150,362 | 3,348,143,456 | 3,348,153,977 |
+
+The prefetch bitstream passed all five public cases with 178 completed
+hardware-writeback matrices and zero fallbacks per case. The summed
+cycle count was 16,735,326,638 (257.467 s), down 0.036% from
+the previously recorded v0.6 total of 16,741,311,469 (257.559 s).
+
 #### Default row writeback release validation
 
 The default firmware passed all five public cases with UART `t` using

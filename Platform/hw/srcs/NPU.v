@@ -104,6 +104,13 @@ module NPU (
     wire row_start = state == ROW_START;
     wire row_stream = state == ROW_STREAM;
     wire writer_ready;
+    wire [6:0] row_next_index = row_index + 7'd1;
+    wire [3:0] row_read_group = row_index[5:2] + {3'd0, row_stream};
+    // The BRAM output register holds the current word through a stall.
+    // On the last accepted byte, read the next word at the same edge
+    // that advances row_index, making its first byte ready next cycle.
+    wire row_prefetch = row_stream && writer_ready && !write_done &&
+                        row_index[1:0] == 3 && row_next_index < row_bytes;
     wire [31:0] stage_word = {24'd0, post_data} << (8 * stage_index);
     integer bias_bank;
 
@@ -121,8 +128,8 @@ module NPU (
     npu_writeback_rows row_buffer (
         .clk(clk), .write_en(stage_store), .write_row(staged_row),
         .write_group(staged_group), .write_data({8'd0, stage_prefix} | stage_word),
-        .read_en(state == ROW_FETCH), .read_row(staged_row),
-        .read_group(row_index[5:2]), .read_data(staged_data)
+        .read_en(state == ROW_FETCH || row_prefetch), .read_row(staged_row),
+        .read_group(row_read_group), .read_data(staged_data)
     );
 
     assign post_ready = state == STAGE || writer_ready;
@@ -443,9 +450,8 @@ module NPU (
                         NPU_out <= {31'd0, write_error};
                         state <= REPLY;
                     end else if (writer_ready) begin
-                        row_index <= row_index + 7'd1;
-                        if (row_index + 7'd1 == row_bytes) state <= ROW_RESPONSE;
-                        else if (row_index[1:0] == 3) state <= ROW_FETCH;
+                        row_index <= row_next_index;
+                        if (row_next_index == row_bytes) state <= ROW_RESPONSE;
                     end
                 end
                 ROW_RESPONSE: if (write_done) begin
