@@ -610,13 +610,11 @@ used 3,011 LUTs, 1,231 flip-flops, five RAMB36 blocks, and four DSPs.
 | 30, `RUN_GEMM` | `mode` (`0` = full, `1` = load A only, `2` = reuse A) | `0` | Status after `C` writeback `done` (`0` OK, `1` error) |
 | 31, `QUERY_STAT` | `0` = DMA, `1` = MAC, `2` = WB, `3` = overlap, `4` = total | `0` | 32-bit cycle counter |
 
-> **Status & Next Steps (Phase 2/3)**: Software driver (`Platform/sw/app/bert_matmul.h`), `tests/bert_public_host.cc` (`software_cfu_raw`), `HW_CBO`, and Arty A7 board inference runs are not yet updated for v2 commands. Until Phase 2 software integration, the TFLM firmware continues to use legacy v1 commands (`16–23`).
-
 On the integration branch, the two v2 configuration commands use 32 and
-33. Commands 24–26 retain the v0.6 fused and row writeback interface.
-The current model firmware exercises the v0.6 driver and writeback path.
-Use the RTL regressions to exercise the 2D engine until its model driver
-is integrated.
+33. Commands 24–26 retain the v0.6 fused and row writeback interface. The
+current TFLM firmware uses the v0.6 driver and cache synchronization.
+The 2D engine is exercised by the RTL regressions. End-to-end 2D inference
+requires the v2 TFLM driver and its Host command model.
 
 #### Phase 1 Verification & Vivado 2024.1 Synthesis (65 MHz)
 
@@ -625,6 +623,35 @@ is integrated.
 - **Post-Route Resource Utilization**:
   - **Top SoC**: `35,158` Slice LUTs (`55.45%`), `33,758` Slice Registers (`26.62%`), `54` Block RAM Tiles (`40.00%`: `25` RAMB36 + `58` RAMB18), `136` DSP48E1s (`56.67%`).
   - **NPU (`MMIO_i/NPU_0/inst`)**: `6,469` LUTs, `2,992` FFs, `23` RAMB36 + `24` RAMB18, `132` DSP48E1s (`128` in `MAC_Array_8x16` + `4` in `npu_quantized_postprocess`).
+
+### v0.6 and 2D MAC integration baseline
+
+This branch combines the board-validated v0.6 writeback baseline
+(`e10dc0c`) with Member 1's 2D MAC and AXI read DMA (`572d69f`).
+The resolved RTL is in merge commit `7a8f636`. All external NPU port
+directions, widths, and names match v0.6. The software and cache
+maintenance are the same as v0.6.
+
+Verilator exercised both CFU paths, including all seven 2D BERT shapes
+and error recovery. The Host model passed all five cases in each of the
+three v0.6 writeback modes. Vivado post-route at 65 MHz reported WNS
++0.261 ns and WHS +0.009 ns. The SoC used 35,363 LUTs, 56 Block RAM tiles
+and 136 DSPs.
+
+The integrated bitstream ran the original v0.6 firmware on Arty A7.
+UART menu `t` passed all five public cases. Each case reported 178
+hardware-writeback matrices and zero fallbacks, and the per-case counts
+sum to the reported total.
+
+| Build | Five-case cycles | Time at 65 MHz |
+| --- | ---: | ---: |
+| v0.6 bitstream | 16,741,311,469 | 257.559 s |
+| Integrated bitstream | 16,731,821,852 | 257.413 s |
+
+The board runs used the same legacy driver and exercised the v0.6
+writeback path. The 2D core's seven BERT-shape results come from RTL
+simulation. Board inference through the 2D core depends on the v2
+TFLM driver and its Host command model.
 
 ### Final Integration
 
