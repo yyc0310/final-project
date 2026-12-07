@@ -1,11 +1,11 @@
 .DEFAULT_GOAL := sw_build
 
 VERILATOR ?= verilator
-.PHONY: prog run sw_build test test-rtl test-host test-softmax test-uart test-postprocess test-writeback test-writeback-tile test-writeback-rows
+.PHONY: prog run sw_build test test-rtl test-core2d test-host test-softmax test-uart test-postprocess test-writeback test-writeback-tile test-writeback-rows
 prog run sw_build:
 	$(MAKE) -C Platform $@
 
-test: test-rtl test-host test-softmax test-uart test-postprocess test-writeback test-writeback-tile test-writeback-rows
+test: test-rtl test-core2d test-host test-softmax test-uart test-postprocess test-writeback test-writeback-tile test-writeback-rows
 
 test-rtl:
 	@mkdir -p "$(CURDIR)/Platform/build"
@@ -13,13 +13,24 @@ test-rtl:
 		build_dir=$$(mktemp -d "$(CURDIR)/Platform/build/npu_test.XXXXXX"); \
 		trap 'rm -rf "$$build_dir"' EXIT; \
 		$(VERILATOR) --cc --exe --build -j 2 -Wno-UNSIGNED \
-			-CFLAGS "-I$(CURDIR)/tflite-micro -I$(CURDIR)/tflite-micro/third_party/gemmlowp -UNDEBUG" \
+			-CFLAGS "-O2 -I$(CURDIR)/tflite-micro -I$(CURDIR)/tflite-micro/third_party/gemmlowp -UNDEBUG" \
 			--Mdir "$$build_dir" --top-module NPU \
-			Platform/hw/srcs/NPU.v Platform/hw/srcs/npu_axi_writeback.v \
-			Platform/hw/srcs/npu_writeback_rows.v \
-			Platform/hw/srcs/npu_quantized_postprocess.v \
+			$(sort $(wildcard Platform/hw/srcs/*.v)) \
 			"$(CURDIR)/tests/npu_matmul_test.cc"; \
 		"$$build_dir/VNPU"
+
+test-core2d:
+	@mkdir -p "$(CURDIR)/Platform/build"
+	@set -e; \
+		build_dir=$$(mktemp -d "$(CURDIR)/Platform/build/core2d_test.XXXXXX"); \
+		trap 'rm -rf "$$build_dir"' EXIT; \
+		$(VERILATOR) --cc --exe --build -j 2 -Wno-UNSIGNED \
+			-CFLAGS "-O2 -UNDEBUG" \
+			--Mdir "$$build_dir" --top-module npu_core_2d \
+			Platform/hw/srcs/PE_mac.v Platform/hw/srcs/MAC_Array_8x16.v \
+			Platform/hw/srcs/npu_axi_read_dma.v Platform/hw/srcs/npu_core_2d.v \
+			"$(CURDIR)/tests/npu_core_2d_test.cc"; \
+		"$$build_dir/Vnpu_core_2d"
 
 test-host:
 	python3 tests/run_bert_public_host.py
