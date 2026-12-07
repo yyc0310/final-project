@@ -35,6 +35,24 @@ alignas(16) uint8_t arena[8000000];
 
 uint64_t staged_groups = 0;
 
+uint32_t v2_M, v2_N, v2_K, v2_flags;
+bool v2_dim_valid = false;
+bool last_mode_v2 = false;
+int v2_a_off = 0, v2_b_off = 0;
+CfuWord v2_addr_a = 0, v2_addr_b = 0, v2_addr_c = 0, v2_addr_bias = 0;
+uint32_t v2_stride_a = 0, v2_stride_c = 0;
+int8_t v2_a_buf[128][8192];
+int32_t v2_c_acc[128][16];
+int32_t v2_bias_buf[2048];
+uint32_t v2_stat[5]{};
+
+uint32_t PackV2Flags(bool has_bias, bool wb_en, bool skip_cbo_b, bool reuse_a,
+                     bool k_accum_init, bool k_accum_last) {
+  return (uint32_t(has_bias) << 0) | (uint32_t(wb_en) << 1) |
+         (uint32_t(skip_cbo_b) << 2) | (uint32_t(reuse_a) << 3) |
+         (uint32_t(k_accum_init) << 4) | (uint32_t(k_accum_last) << 5);
+}
+
 int SignedOffset(uint32_t value) {
   const int low = value & 511;
   return low >= 256 ? low - 512 : low;
@@ -69,6 +87,7 @@ uint32_t software_cfu_raw(uint32_t funct3, uint32_t command, CfuWord x,
       return 0;
     case 19:
       assert(x < bert_accel::kLanes);
+      last_mode_v2 = false;
       for (unsigned lane = 0; lane <= x; ++lane) {
         int32_t sum = 0;
         for (int i = 0; i < depth; ++i) {
@@ -80,6 +99,9 @@ uint32_t software_cfu_raw(uint32_t funct3, uint32_t command, CfuWord x,
       active_banks = x + 1;
       return 0;
     case 20:
+      if (last_mode_v2) {
+        return static_cast<uint32_t>(v2_c_acc[x & 127u][y & 15u]);
+      }
       assert(x < bert_accel::kLanes);
       return sums[x];
     case 21:
@@ -134,6 +156,132 @@ uint32_t software_cfu_raw(uint32_t funct3, uint32_t command, CfuWord x,
       std::memcpy(output, staged[y >> 7], length);
       return 0;
     }
+    case 27:
+      v2_addr_a = x;
+      v2_addr_b = y;
+      return 0;
+    case 28:
+      v2_addr_c = x;
+      v2_addr_bias = y;
+      return 0;
+    case 29:
+      v2_stride_a = static_cast<uint32_t>(x);
+      v2_stride_c = static_cast<uint32_t>(y);
+      return 0;
+    case 30: {
+      const uint32_t mode = static_cast<uint32_t>(x);
+      const bool has_bias = (v2_flags & (1u << 0)) != 0;
+      const bool wb_en = (v2_flags & (1u << 1)) != 0;
+      const bool reuse_a = (v2_flags & (1u << 3)) != 0;
+      const bool k_accum_init = (v2_flags & (1u << 4)) != 0;
+      const bool k_accum_last = (v2_flags & (1u << 5)) != 0;
+      if (!v2_dim_valid || mode > 2u ||
+          (mode != 1u && wb_en && k_accum_last && !quant_valid)) {
+        return 1;
+      }
+      last_mode_v2 = true;
+      const uint32_t eff_stride_a = v2_stride_a ? v2_stride_a : v2_K;
+      const uint32_t eff_stride_c = v2_stride_c ? v2_stride_c : v2_N;
+      const uint32_t row_words = (v2_K + 3u) >> 2;
+      const uint32_t max_m_block = row_words <= 128  ? 128u :
+                                   row_words <= 256  ? 64u :
+                                   row_words <= 512  ? 32u :
+                                   row_words <= 1024 ? 16u : 8u;
+      const auto* a_ptr = reinterpret_cast<const int8_t*>(v2_addr_a);
+      const auto* b_ptr = reinterpret_cast<const int8_t*>(v2_addr_b);
+      auto* c_ptr = reinterpret_cast<int8_t*>(v2_addr_c);
+
+      if (mode != 1u && has_bias && v2_addr_bias != 0) {
+        std::memcpy(v2_bias_buf, reinterpret_cast<const void*>(v2_addr_bias),
+                    v2_N * sizeof(int32_t));
+      }
+      if (mode == 1u) {
+        const uint32_t rows = std::min(v2_M, max_m_block);
+        for (uint32_t r = 0; r < rows; ++r) {
+          std::memcpy(v2_a_buf[r], a_ptr + size_t(r) * eff_stride_a, v2_K);
+        }
+        v2_stat[0] = (rows * v2_K + 3u) >> 2;
+        v2_stat[1] = 0;
+        v2_stat[2] = 0;
+        v2_stat[3] = 0;
+        v2_stat[4] = v2_stat[0];
+        return 0;
+      }
+
+      uint32_t total_mac = 0;
+      for (uint32_t m_base = 0; m_base < v2_M; m_base += max_m_block) {
+        const uint32_t m_rows = std::min(max_m_block, v2_M - m_base);
+        if (!((mode == 2u || reuse_a) && m_base == 0)) {
+          for (uint32_t r = 0; r < m_rows; ++r) {
+            std::memcpy(v2_a_buf[r],
+                        a_ptr + size_t(m_base + r) * eff_stride_a, v2_K);
+          }
+        }
+        for (uint32_t n_base = 0; n_base < v2_N; n_base += 16u) {
+          const uint32_t active_cols = std::min(16u, v2_N - n_base);
+          for (uint32_t r = 0; r < m_rows; ++r) {
+            for (uint32_t c = 0; c < active_cols; ++c) {
+              int32_t acc = k_accum_init ? 0 : v2_c_acc[r][c];
+              const int8_t* b_row = b_ptr + size_t(n_base + c) * v2_K;
+              for (uint32_t k = 0; k < v2_K; ++k) {
+                acc += (int32_t(v2_a_buf[r][k]) + v2_a_off) *
+                       (int32_t(b_row[k]) + v2_b_off);
+              }
+              v2_c_acc[r][c] = acc;
+              ++dots;
+            }
+          }
+          total_mac += ((m_rows + 7u) >> 3) * v2_K;
+          if (wb_en && k_accum_last) {
+            auto* tile_out = c_ptr + size_t(m_base) * eff_stride_c + n_base;
+            if (fail_writeback_after == 0) {
+              tile_out[0] = 99;
+              return 1;
+            }
+            if (fail_writeback_after > 0) --fail_writeback_after;
+            for (uint32_t r = 0; r < m_rows; ++r) {
+              for (uint32_t c = 0; c < active_cols; ++c) {
+                const int32_t bval =
+                    (has_bias && v2_addr_bias != 0) ? v2_bias_buf[n_base + c] : 0;
+                int32_t q = tflite::MultiplyByQuantizedMultiplier(
+                    v2_c_acc[r][c] + bval, output_multiplier, output_shift) +
+                    output_offset;
+                tile_out[size_t(r) * eff_stride_c + c] =
+                    static_cast<int8_t>(std::max(output_min, std::min(output_max, q)));
+              }
+            }
+          }
+        }
+      }
+      v2_stat[0] = (v2_N * v2_K + 3u) >> 2;
+      v2_stat[1] = total_mac;
+      v2_stat[2] = (wb_en && k_accum_last) ? (v2_M * v2_N) : 0u;
+      v2_stat[3] = (v2_N > 16u && total_mac > 0) ? std::min(v2_stat[0], total_mac) : 0u;
+      v2_stat[4] = v2_stat[0] + v2_stat[1];
+      return 0;
+    }
+    case 31:
+      return x < 5u ? v2_stat[x] : 0u;
+    case 32: {
+      const uint32_t m = static_cast<uint32_t>(x) & 0xFFFFu;
+      const uint32_t n = (static_cast<uint32_t>(x) >> 16) & 0xFFFFu;
+      const uint32_t k = static_cast<uint32_t>(y) & 0xFFFFu;
+      const uint32_t flags = (static_cast<uint32_t>(y) >> 16) & 0xFFFFu;
+      if (m == 0 || n == 0 || k == 0 || k > 8192 || ((flags & 1u) && n > 2048)) {
+        v2_dim_valid = false;
+        return 1;
+      }
+      v2_M = m;
+      v2_N = n;
+      v2_K = k;
+      v2_flags = flags;
+      v2_dim_valid = true;
+      return 0;
+    }
+    case 33:
+      v2_a_off = SignedOffset(static_cast<uint32_t>(x));
+      v2_b_off = SignedOffset(static_cast<uint32_t>(x) >> 9);
+      return 0;
     default:
       assert(false && "unknown NPU command");
       return 1;
@@ -199,6 +347,111 @@ int main(int argc, char** argv) {
   assert(fail_writeback_after == 0 && bert_accel::WritebackCounters().failed == 1);
   for (int i = 0; i < 10; ++i) assert(row_output[i] == (i < 5 ? 10 : -10));
   fail_writeback_after = -1;
+
+  // Verify CFU v2 (funct7 = 32, 33, 27..31, shared 20/21) host model.
+  {
+    assert(software_cfu_raw(0, 30, 0, 0) == 1);
+    assert(software_cfu_raw(0, 32, 0 | (4u << 16), 16) == 1);
+    assert(software_cfu_raw(0, 32, 4u | (2049u << 16),
+                            16u | (PackV2Flags(true, false, false, false, true, true) << 16)) == 1);
+
+    constexpr uint32_t M = 3, N = 5, K = 125, kStrideA = 128, kStrideC = 8;
+    std::vector<int8_t> a_src(M * kStrideA, 0x55);
+    std::vector<int8_t> b1_src(N * K), b2_src(N * K);
+    std::vector<int32_t> v2_bias(N);
+    for (uint32_t m = 0; m < M; ++m) {
+      for (uint32_t k = 0; k < K; ++k) {
+        a_src[m * kStrideA + k] = static_cast<int8_t>((int(m * 31 + k) % 255) - 128);
+      }
+    }
+    const auto a_orig = a_src;
+    for (uint32_t n = 0; n < N; ++n) {
+      v2_bias[n] = int32_t(n * 17) - 30;
+      for (uint32_t k = 0; k < K; ++k) {
+        b1_src[n * K + k] = static_cast<int8_t>((int(n * 19 + k) % 255) - 128);
+        b2_src[n * K + k] = static_cast<int8_t>((int(n * 7 + k * 3) % 13) - 6);
+      }
+    }
+
+    const int a_off = -128, b_off = 128;
+    const uint32_t off_packed =
+        (uint32_t(a_off) & 511u) | ((uint32_t(b_off) & 511u) << 9);
+    std::vector<int8_t> c_out(M * kStrideC, 77);
+    const uint32_t f_raw = PackV2Flags(false, false, false, false, true, false);
+    assert(software_cfu_raw(0, 32, M | (N << 16), K | (f_raw << 16)) == 0);
+    assert(software_cfu_raw(0, 33, off_packed, 0) == 0);
+    assert(software_cfu_raw(0, 27, reinterpret_cast<CfuWord>(a_src.data()),
+                            reinterpret_cast<CfuWord>(b1_src.data())) == 0);
+    assert(software_cfu_raw(0, 28, reinterpret_cast<CfuWord>(c_out.data()), 0) == 0);
+    assert(software_cfu_raw(0, 29, kStrideA, kStrideC) == 0);
+    // Load A only, clobber source A, then reuse A via mode=2 + shared cmd 20
+    assert(software_cfu_raw(0, 30, 1, 0) == 0);
+    std::fill(a_src.begin(), a_src.end(), 0);
+    assert(software_cfu_raw(0, 30, 2, 0) == 0);
+    for (uint32_t m = 0; m < M; ++m) {
+      for (uint32_t n = 0; n < N; ++n) {
+        int32_t acc = 0;
+        for (uint32_t k = 0; k < K; ++k) {
+          acc += (int32_t(a_orig[m * kStrideA + k]) + a_off) *
+                 (int32_t(b1_src[n * K + k]) + b_off);
+        }
+        assert(software_cfu_raw(0, 20, m, n) == static_cast<uint32_t>(acc));
+      }
+    }
+
+    // Two-slice accumulation (k_accum_init=0) + bias + quantized writeback + retry
+    assert(software_cfu_raw(0, 21, 1u << 29,
+                            uint32_t(uint8_t(-3)) | (uint32_t(uint8_t(5)) << 8) |
+                            (uint32_t(uint8_t(-100)) << 16) |
+                            (uint32_t(uint8_t(110)) << 24)) == 0);
+    const uint32_t f_acc = PackV2Flags(true, true, false, true, false, true);
+    assert(software_cfu_raw(0, 32, M | (N << 16), K | (f_acc << 16)) == 0);
+    assert(software_cfu_raw(0, 27, reinterpret_cast<CfuWord>(a_src.data()),
+                            reinterpret_cast<CfuWord>(b2_src.data())) == 0);
+    assert(software_cfu_raw(0, 28, reinterpret_cast<CfuWord>(c_out.data()),
+                            reinterpret_cast<CfuWord>(v2_bias.data())) == 0);
+    fail_writeback_after = 0;
+    assert(software_cfu_raw(0, 30, 2, 0) == 1);
+    assert(c_out[0] == 99);
+    fail_writeback_after = -1;
+
+    // Re-run slice 1 (init) + slice 2 (accum + wb) cleanly
+    const uint32_t f_s1 = PackV2Flags(false, false, false, true, true, false);
+    assert(software_cfu_raw(0, 32, M | (N << 16), K | (f_s1 << 16)) == 0);
+    assert(software_cfu_raw(0, 27, reinterpret_cast<CfuWord>(a_src.data()),
+                            reinterpret_cast<CfuWord>(b1_src.data())) == 0);
+    assert(software_cfu_raw(0, 30, 2, 0) == 0);
+    assert(software_cfu_raw(0, 32, M | (N << 16), K | (f_acc << 16)) == 0);
+    assert(software_cfu_raw(0, 27, reinterpret_cast<CfuWord>(a_src.data()),
+                            reinterpret_cast<CfuWord>(b2_src.data())) == 0);
+    assert(software_cfu_raw(0, 30, 2, 0) == 0);
+    assert(software_cfu_raw(0, 31, 1, 0) > 0 && software_cfu_raw(0, 31, 4, 0) > 0);
+    for (uint32_t m = 0; m < M; ++m) {
+      for (uint32_t n = 0; n < N; ++n) {
+        int32_t acc = 0;
+        for (uint32_t k = 0; k < K; ++k) {
+          acc += (int32_t(a_orig[m * kStrideA + k]) + a_off) *
+                 (int32_t(b1_src[n * K + k]) + b_off +
+                  int32_t(b2_src[n * K + k]) + b_off);
+        }
+        int32_t q = tflite::MultiplyByQuantizedMultiplier(
+            acc + v2_bias[n], 1 << 29, -3) + 5;
+        int8_t exp = static_cast<int8_t>(std::max(-100, std::min(110, q)));
+        assert(c_out[m * kStrideC + n] == exp);
+      }
+      for (uint32_t pad = N; pad < kStrideC; ++pad) {
+        assert(c_out[m * kStrideC + pad] == 77);
+      }
+    }
+
+    // Verify legacy cmd 19 resets last_mode_v2 for cmd 20.
+    assert(software_cfu_raw(0, 16, 4, 0) == 0);
+    assert(software_cfu_raw(0, 17, reinterpret_cast<CfuWord>(lhs), 0) == 0);
+    assert(software_cfu_raw(0, 18, reinterpret_cast<CfuWord>(rhs), 0) == 0);
+    assert(software_cfu_raw(0, 19, 0, 0) == 0);
+    assert(software_cfu_raw(0, 20, 0, 0) == 20);
+    std::puts("PASS CFU v2 (32, 33, 27..31, shared 20/21) software_cfu_raw model self-tests");
+  }
 
   std::ifstream input(argv[1], std::ios::binary);
   const std::vector<uint8_t> bytes((std::istreambuf_iterator<char>(input)), {});

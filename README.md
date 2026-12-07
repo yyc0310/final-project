@@ -650,8 +650,11 @@ sum to the reported total.
 
 The board runs used the same legacy driver and exercised the v0.6
 writeback path. The 2D core's seven BERT-shape results come from RTL
-simulation. Board inference through the 2D core depends on the v2
-TFLM driver and its Host command model.
+simulation. `tests/bert_public_host.cc` (`software_cfu_raw`) now models
+the v2 CFU commands (`32`, `33`, `27–31`, and shared `20`/`21`) and
+passes standalone self-tests alongside all three v0.6 host modes;
+end-to-end 2D board inference now depends only on the v2 TFLM driver
+in `Platform/sw/app/bert_matmul.h`.
 
 ### Final Integration
 
