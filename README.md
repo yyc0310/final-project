@@ -680,6 +680,21 @@ mismatches and CFU status 0. The WB and core counters reported 131 and
 723 cycles. The CPU measured 731 cycles around the GEMM command. The
 RTL is identical to `ca52b3e`, which added the Host command model.
 
+The same firmware also checks M=2, N=7, K=2048 with two K=1024
+slices and distinct operands. It compares all 14 raw accumulators via
+CFU 20 after each slice. After slice 1 it checks that all 64 observed
+DDR bytes retain their sentinel values. After slice 2 it checks the
+14 quantized outputs against the full-depth TFLM reference, with one
+bias addition, and checks the same 50 guard or padding bytes.
+
+| K=2048 slice | CFU status | Writeback cycles | Core cycles | CPU cycles |
+| --- | ---: | ---: | ---: | ---: |
+| 1, initialize | 0 | 0 | 3,746 | 3,756 |
+| 2, accumulate and write | 0 | 131 | 3,868 | 3,878 |
+
+Both the K=9 case and the K=2048 case passed with zero mismatches on
+the same 65 MHz bitstream. The K=2048 check uses a single output tile.
+
 ### Final Integration
 
 All members jointly verify FullyConnected and BatchMatMul acceleration, golden
