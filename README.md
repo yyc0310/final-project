@@ -656,6 +656,30 @@ passes standalone self-tests alongside all three v0.6 host modes;
 end-to-end 2D board inference now depends only on the v2 TFLM driver
 in `Platform/sw/app/bert_matmul.h`.
 
+### 2D MAC quantized writeback board smoke test
+
+Use the 65 MHz integration bitstream built with the v2 CFU command map
+(`32`, `33`, `27–31`, and shared `21`). Build the one-shot RV32 firmware
+with the firmware-compatible TFLM headers.
+
+```sh
+smoke_build="$PWD/Platform/build/team-2d-smoke"
+make -C Platform/sw prepare-src BUILD_DIR="$smoke_build"
+make -C Platform/sw -j2 all MODEL_FILE= MODEL_PROFILE= \
+  BUILD_DIR="$smoke_build" ALL_APP_CC_SRCS="$PWD/tests/npu_2d_writeback_board.cc"
+```
+
+After uploading `main.bin`, UART prints `NPU 2D DDR WRITEBACK PASS` on
+success. The test runs a biased, requantized INT8 GEMM with M=2, N=7,
+K=9, A stride 12, and C stride 13. The first output row starts at
+offset 4093 in a 4 KiB page. The test compares all 14 output bytes
+against TFLM reference arithmetic and checks 50 guard or padding bytes.
+
+On Arty A7 the integration bitstream from `7a8f636` produced zero byte
+mismatches and CFU status 0. The WB and core counters reported 131 and
+723 cycles. The CPU measured 731 cycles around the GEMM command. The
+RTL is identical to `ca52b3e`, which added the Host command model.
+
 ### Final Integration
 
 All members jointly verify FullyConnected and BatchMatMul acceleration, golden
