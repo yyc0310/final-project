@@ -251,11 +251,13 @@ inline void BatchMatMul(const FullyConnectedParams& params,
                          lhs_rows * rhs_cols;
 
         if (std::is_same<T, int8_t>::value &&
-            bert_accel::TryMatrix(
+            // Reference naming is reversed: rhs_ptr2 is public LHS (A),
+            // lhs_ptr2 is the physically transformed public RHS ([N][K]).
+            bert_accel::TrySelectedMatrix(
                 reinterpret_cast<const int8_t*>(rhs_ptr2),
                 reinterpret_cast<const int8_t*>(lhs_ptr2), rhs_cols,
-                lhs_rows, accum_depth, input_offset, filter_offset,
-                params, nullptr, reinterpret_cast<int8_t*>(out_ptr))) {
+                lhs_rows, accum_depth, params, nullptr,
+                reinterpret_cast<int8_t*>(out_ptr), bert_accel::gemm_v2::Operator::kBMM)) {
           continue;
         }
 

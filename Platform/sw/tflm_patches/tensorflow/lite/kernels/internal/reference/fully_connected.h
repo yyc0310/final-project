@@ -31,9 +31,8 @@ inline bool TryBertFullyConnectedInt8(
     const FullyConnectedParams& params, const int8_t* input,
     const int8_t* weights, const int32_t* bias, int batches, int channels,
     int depth, int8_t* output) {
-  return bert_accel::TryMatrix(input, weights, batches, channels, depth,
-                               params.input_offset, params.weights_offset,
-                               params, bias, output,
+  return bert_accel::TrySelectedMatrix(input, weights, batches, channels, depth,
+                               params, bias, output, bert_accel::gemm_v2::Operator::kFC,
                                /*allow_row_writeback=*/true);
 }
 

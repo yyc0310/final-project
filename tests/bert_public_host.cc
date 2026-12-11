@@ -17,6 +17,9 @@
 #include "tensorflow/lite/schema/schema_generated.h"
 #include "tflm_ops.h"
 #include "bert_cfu_v2_driver_test.h"
+#include "bert_gemm_v2_test.h"
+#include "bert_fc_v2_test.h"
+#include "bert_bmm_v2_test.h"
 
 extern "C" void DebugLog(const char* message) { std::fputs(message, stderr); }
 
@@ -32,7 +35,7 @@ int output_shift, output_offset, output_min, output_max;
 bool quant_valid;
 int fail_writeback_after = -1;
 uint64_t dots, fused_commands;
-alignas(16) uint8_t arena[8000000];
+alignas(32) uint8_t arena[8000000];
 
 uint64_t staged_groups = 0;
 
@@ -46,6 +49,7 @@ int8_t v2_a_buf[128][8192];
 int32_t v2_c_acc[128][16];
 int32_t v2_bias_buf[2048];
 uint32_t v2_stat[5]{};
+uint64_t observed_v2_runs = 0;  // Additive transport instrumentation only.
 
 uint32_t PackV2Flags(bool has_bias, bool wb_en, bool skip_cbo_b, bool reuse_a,
                      bool k_accum_init, bool k_accum_last) {
@@ -170,6 +174,7 @@ uint32_t software_cfu_raw(uint32_t funct3, uint32_t command, CfuWord x,
       v2_stride_c = static_cast<uint32_t>(y);
       return 0;
     case 30: {
+      ++observed_v2_runs;
       const uint32_t mode = static_cast<uint32_t>(x);
       const bool has_bias = (v2_flags & (1u << 0)) != 0;
       const bool wb_en = (v2_flags & (1u << 1)) != 0;
@@ -290,7 +295,24 @@ uint32_t software_cfu_raw(uint32_t funct3, uint32_t command, CfuWord x,
 }
 
 int main(int argc, char** argv) {
-  if (argc != 2) return 2;
+  std::setvbuf(stdout, nullptr, _IOLBF, 0);
+  if (argc == 3 && std::strcmp(argv[2], "--gemm-only") == 0) {
+    bert_gemm_v2_test::Run(fail_writeback_after, observed_v2_runs);
+    return 0;
+  }
+  if (argc == 3 && std::strcmp(argv[2], "--fc-only") == 0) {
+    bert_fc_v2_test::Run(fail_writeback_after, observed_v2_runs);
+    return 0;
+  }
+  if (argc == 3 && std::strcmp(argv[2], "--bmm-only") == 0) {
+    bert_bmm_v2_test::Run(fail_writeback_after, observed_v2_runs);
+    return 0;
+  }
+  const bool fc_public_only = argc == 3 && std::strcmp(argv[2], "--fc-public-only") == 0;
+  const bool v2_public_only = argc == 3 && std::strcmp(argv[2], "--v2-public-only") == 0;
+  if (argc != 2 && !fc_public_only && !v2_public_only) return 2;
+  bert_accel::V2FCMode() = false;
+  bert_accel::V2BMMMode() = false;
   const int8_t lhs[] = {1, 2, 3, 4};
   const int8_t rhs[] = {2, 2, 2, 2};
   int8_t result[] = {91, 91, 91};
@@ -459,6 +481,8 @@ int main(int argc, char** argv) {
   std::ifstream input(argv[1], std::ios::binary);
   const std::vector<uint8_t> bytes((std::istreambuf_iterator<char>(input)), {});
   if (bytes.empty()) return 2;
+  bert_accel::SetHostMemory(0, arena, sizeof(arena));
+  bert_accel::SetHostMemory(1, bytes.data(), bytes.size());
   const auto* model = tflite::GetModel(bytes.data());
   if (model->version() != TFLITE_SCHEMA_VERSION) return 2;
   ProjectOpResolver resolver;
@@ -468,7 +492,10 @@ int main(int argc, char** argv) {
 
   const size_t count = model_io_sample_count();
   assert(count == sizeof(public_golden_output) / sizeof(public_golden_output[0]));
-  for (int mode = 0; mode < 3; ++mode) {
+  for (int mode = v2_public_only ? 4 : fc_public_only ? 3 : 0;
+       mode < (fc_public_only ? 4 : 5); ++mode) {
+    bert_accel::V2FCMode() = mode >= 3;
+    bert_accel::V2BMMMode() = mode == 4;
     const bool fused = mode == 1;
     const bool row_writeback = mode == 2;
     bert_accel::FusedWritebackMode() = fused;
@@ -480,6 +507,8 @@ int main(int argc, char** argv) {
       const uint64_t fused_before = fused_commands;
       const uint64_t staged_before = staged_groups;
       bert_accel::WritebackCounters() = {};
+      bert_accel::gemm_v2::Counters() = {};
+      const auto runs_before = observed_v2_runs;
       if (interpreter.Invoke() != kTfLiteOk) return 4;
       const auto* output = interpreter.output(0);
       if (output->type != kTfLiteFloat32 || output->bytes != 2 * sizeof(float)) return 5;
@@ -496,9 +525,28 @@ int main(int argc, char** argv) {
       const auto writeback = bert_accel::WritebackCounters();
       std::printf("NPU writeback matrices: %u complete, %u fallback\n",
                   writeback.completed, writeback.failed);
-      if (writeback.completed == 0 || writeback.failed != 0) return 7;
+      if ((mode != 4 && writeback.completed == 0) || writeback.failed != 0) return 7;
+      const auto& routes = bert_accel::gemm_v2::Counters();
+      if (mode >= 3) {
+        const unsigned bmm = mode == 4 ? 128 : 0;
+        assert(routes.successful == 50 + bmm && routes.by_operator[1] == 50);
+        assert(routes.by_operator[2] == bmm);
+        assert(routes.commands30 == 50 + bmm && observed_v2_runs - runs_before == 50 + bmm);
+        assert(routes.legacy == 128 - bmm && routes.reference == 0);
+        assert(routes.configuration_failed == 0 && routes.run_failed == 0);
+        assert(routes.shapes[0] == 32 && routes.shapes[1] == 8 && routes.shapes[2] == 8);
+        assert(routes.shapes[3] == 1 && routes.shapes[4] == 1);
+        assert(routes.shapes[5] == bmm / 2 && routes.shapes[6] == bmm / 2);
+        for (auto reason : routes.reasons) assert(reason == 0);
+        std::printf("V2 routes: FC=50 BMM=%u success=%u RUN30=%u legacy=%u reference=0 shapes=32,8,8,1,1,%u,%u\n",
+                     bmm, 50+bmm, 50+bmm, 128-bmm, bmm/2, bmm/2);
+      } else {
+        assert(routes.successful == 0 && observed_v2_runs == runs_before);
+        assert(routes.legacy == 178 && routes.reference == 0);
+      }
     }
     std::printf("PASS %zu/%zu public cases through host NPU command model (%s)\n",
-                count, count, row_writeback ? "row writeback" : (fused ? "fused" : "separate"));
+                count, count, mode == 4 ? "FC v2 / BMM v2" : mode == 3 ? "FC v2 / BMM legacy" :
+                (row_writeback ? "row writeback" : (fused ? "fused" : "separate")));
   }
 }

@@ -35,6 +35,24 @@ test-core2d:
 test-host:
 	python3 tests/run_bert_public_host.py
 
+.PHONY: test-gemm-v2
+test-gemm-v2:
+	python3 tests/run_bert_public_host.py --suite gemm --build-dir Platform/build/member2-host
+
+.PHONY: test-fc-v2
+test-fc-v2:
+	python3 tests/run_bert_public_host.py --suite fc --build-dir Platform/build/member2-host
+
+.PHONY: test-fc-public-v2
+test-fc-public-v2:
+	python3 tests/run_bert_public_host.py --suite fc-public --build-dir Platform/build/member2-host
+
+.PHONY: test-bmm-v2 test-public-v2
+test-bmm-v2:
+	python3 tests/run_bert_public_host.py --suite bmm --build-dir Platform/build/member2-host
+test-public-v2:
+	python3 tests/run_bert_public_host.py --suite v2-public --build-dir Platform/build/member2-host
+
 # Functional v2 driver regressions use the existing NPU model in test-host.
 # This fast transport test checks exact encodings, validation and pointer width.
 test-cfu-v2-encoding:

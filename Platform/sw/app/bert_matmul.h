@@ -4,12 +4,56 @@
 #include <algorithm>
 #include <cstdint>
 #include <cstring>
+#include <cstdio>
 
 #include "cbo.h"
 #include "cfu.h"
+#include "bert_gemm_v2.h"
 #include "tensorflow/lite/kernels/internal/common.h"
 
 namespace bert_accel {
+
+// Production selectors. Explicitly disabling v2 preserves all legacy modes.
+// Host tests can select each operator independently in a single binary.
+#ifndef BERT_USE_NPU_V2_FC
+#define BERT_USE_NPU_V2_FC 1
+#endif
+#ifndef BERT_USE_NPU_V2_BMM
+#define BERT_USE_NPU_V2_BMM 1
+#endif
+#if BERT_NPU_RUNTIME_V2_MODE
+inline bool& V2FCMode() { static bool enabled = BERT_USE_NPU_V2_FC; return enabled; }
+inline bool& V2BMMMode() { static bool enabled = BERT_USE_NPU_V2_BMM; return enabled; }
+#endif
+
+#if defined(BERT_NPU_HOST_TEST)
+// Native allocations are not DDR. The harness registers REAL backing memory,
+// including arena/model padding; never manufacture bounds from pointer starts.
+inline gemm_v2::Memory* HostMemoryWindows() {
+  static gemm_v2::Memory windows[8]; return windows;
+}
+inline void SetHostMemory(unsigned slot, const void* p, uint64_t bytes) {
+  if (slot < 8) HostMemoryWindows()[slot] = gemm_v2::Memory(p, bytes);
+}
+#endif
+inline gemm_v2::Memory DmaMemory(const void* p) {
+#if defined(__riscv)
+  (void)p;
+  // Bare-metal linker.ld maps the whole DDR window. Invocation is synchronous
+  // and single threaded; no interrupt/other DMA may access these owned lines.
+  return gemm_v2::Memory(reinterpret_cast<const void*>(0x60000000u), 0x10000000u);
+#elif defined(BERT_NPU_HOST_TEST)
+  const uintptr_t address = reinterpret_cast<uintptr_t>(p);
+  for (unsigned i = 0; i < 8; ++i) {
+    const auto& memory = HostMemoryWindows()[i];
+    if (address >= memory.begin && address - memory.begin < memory.bytes)
+      return memory;
+  }
+  return gemm_v2::Memory();
+#else
+  (void)p; return gemm_v2::Memory();
+#endif
+}
 
 constexpr int kMaxDepth = 4096;
 constexpr int kLanes = 4;
@@ -223,6 +267,7 @@ inline bool TryMatrix(const int8_t* a, const int8_t* b, int a_rows, int b_rows,
     if (complete) ++counters.completed;
     else ++counters.failed;
   }
+  if (complete) gemm_v2::RecordLegacy();
   return complete;
 #else
   (void)a;
@@ -237,6 +282,67 @@ inline bool TryMatrix(const int8_t* a, const int8_t* b, int a_rows, int b_rows,
   (void)output;
   return false;
 #endif
+}
+
+// Return false directly to the existing operator's reference loops on ANY v2
+// rejection/failure. In particular a failed RUN never retries legacy DMA over
+// partially written output. FC recomputes the whole output; BMM one batch.
+inline bool TrySelectedMatrix(
+    const int8_t* a, const int8_t* b, int m, int n, int k,
+    const tflite::FullyConnectedParams& params, const int32_t* bias,
+    int8_t* output, gemm_v2::Operator op, bool allow_row_writeback = false) {
+#if BERT_USE_NPU && !defined(CFU_SOFTWARE_DEFINED) && \
+    (defined(__riscv) || defined(BERT_NPU_HOST_TEST))
+#if BERT_NPU_RUNTIME_V2_MODE
+  const bool enabled = op == gemm_v2::Operator::kFC ? V2FCMode() : V2BMMMode();
+#else
+  const bool enabled = op == gemm_v2::Operator::kFC ? BERT_USE_NPU_V2_FC : BERT_USE_NPU_V2_BMM;
+#endif
+  if (enabled) {
+    gemm_v2::Job job;
+    job.a = a; job.b = b; job.c = output; job.bias = bias;
+    job.m = m; job.n = n; job.k = k;
+    job.a_stride = job.b_stride = k > 0 ? uint64_t(k) : 0;
+    job.c_stride = n > 0 ? uint64_t(n) : 0;
+    job.a_offset = params.input_offset; job.b_offset = params.weights_offset;
+    job.multiplier = params.output_multiplier; job.shift = params.output_shift;
+    job.zero_point = params.output_offset;
+    job.minimum = params.quantized_activation_min;
+    job.maximum = params.quantized_activation_max;
+    job.has_bias = bias != nullptr; job.op = op;
+    job.a_memory = DmaMemory(a); job.b_memory = DmaMemory(b);
+    job.c_memory = DmaMemory(output); job.bias_memory = DmaMemory(bias);
+    job.exclusive_c_lines = true;
+    if (gemm_v2::Execute(job).success()) return true;
+#if BERT_GEMM_V2_DIAGNOSTICS
+    std::printf("v2 fallback op=%u M=%d N=%d K=%d reason=%s command=%u status=%u\n",
+                 unsigned(op), m, n, k, gemm_v2::ReasonName(job.result.reason),
+                 job.result.failed_command, job.result.hardware_status);
+#if defined(BERT_NPU_HOST_TEST)
+    std::printf("v2 memory: A=%p [%llx,+%llu] B=%p [%llx,+%llu] C=%p [%llx,+%llu]\n",
+                static_cast<const void*>(a), (unsigned long long)job.a_memory.begin,
+                (unsigned long long)job.a_memory.bytes, static_cast<const void*>(b),
+                (unsigned long long)job.b_memory.begin, (unsigned long long)job.b_memory.bytes,
+                static_cast<void*>(output), (unsigned long long)job.c_memory.begin,
+                (unsigned long long)job.c_memory.bytes);
+#endif
+#endif
+    gemm_v2::RecordReference();
+    return false;
+  }
+#endif
+  const bool complete = TryMatrix(a, b, m, n, k, params.input_offset,
+                                  params.weights_offset, params, bias, output,
+                                  allow_row_writeback);
+  if (!complete) {
+    gemm_v2::RecordReference();
+#if BERT_USE_NPU && !defined(CFU_SOFTWARE_DEFINED)
+    gemm_v2::Count(gemm_v2::Counters().reasons[unsigned(gemm_v2::Reason::kLegacyFailure)]);
+#else
+    gemm_v2::Count(gemm_v2::Counters().reasons[unsigned(gemm_v2::Reason::kDisabled)]);
+#endif
+  }
+  return complete;
 }
 
 }  // namespace bert_accel
