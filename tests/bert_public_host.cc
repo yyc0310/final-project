@@ -16,6 +16,7 @@
 #include "tensorflow/lite/micro/micro_interpreter.h"
 #include "tensorflow/lite/schema/schema_generated.h"
 #include "tflm_ops.h"
+#include "bert_cfu_v2_driver_test.h"
 
 extern "C" void DebugLog(const char* message) { std::fputs(message, stderr); }
 
@@ -452,6 +453,8 @@ int main(int argc, char** argv) {
     assert(software_cfu_raw(0, 20, 0, 0) == 20);
     std::puts("PASS CFU v2 (32, 33, 27..31, shared 20/21) software_cfu_raw model self-tests");
   }
+
+  bert_cfu_v2_driver_test::Run(fail_writeback_after);
 
   std::ifstream input(argv[1], std::ios::binary);
   const std::vector<uint8_t> bytes((std::istreambuf_iterator<char>(input)), {});

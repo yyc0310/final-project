@@ -1,7 +1,7 @@
 .DEFAULT_GOAL := sw_build
 
 VERILATOR ?= verilator
-.PHONY: prog run sw_build test test-rtl test-core2d test-host test-softmax test-uart test-postprocess test-writeback test-writeback-tile test-writeback-rows
+.PHONY: prog run sw_build test test-rtl test-core2d test-host test-softmax test-uart test-postprocess test-writeback test-writeback-tile test-writeback-rows test-cfu-v2-encoding
 prog run sw_build:
 	$(MAKE) -C Platform $@
 
@@ -34,6 +34,17 @@ test-core2d:
 
 test-host:
 	python3 tests/run_bert_public_host.py
+
+# Functional v2 driver regressions use the existing NPU model in test-host.
+# This fast transport test checks exact encodings, validation and pointer width.
+test-cfu-v2-encoding:
+	@set -e; \
+		build_dir=$$(mktemp -d); \
+		trap 'rm -rf "$$build_dir"' EXIT; \
+		$(CXX) -std=c++11 -O2 -Wall -Wextra -Werror -UNDEBUG \
+			-IPlatform/sw/app tests/bert_cfu_v2_encoding_test.cc \
+			-o "$$build_dir/cfu_v2_encoding"; \
+		"$$build_dir/cfu_v2_encoding"
 
 test-softmax:
 	@mkdir -p "$(CURDIR)/Platform/build"
