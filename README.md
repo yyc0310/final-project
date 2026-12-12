@@ -695,6 +695,37 @@ bias addition, and checks the same 50 guard or padding bytes.
 Both the K=9 case and the K=2048 case passed with zero mismatches on
 the same 65 MHz bitstream. The K=2048 check uses a single output tile.
 
+### CFU v2 integration board validation
+
+The `bd5acfc` firmware passed on Arty A7-100T at 65 MHz. The A/B runs used the
+same integrated bitstream, compiler settings, model, and five public fixtures.
+The two firmware builds differed only in `BERT_USE_NPU_V2_FC` and
+`BERT_USE_NPU_V2_BMM`. Legacy retained v0.6 row writeback. Production used v2
+for both operators. See the [driver handoff](docs/MEMBER2_HANDOFF.md) for build
+commands and the earlier A/B run.
+
+| Public case | Legacy Invoke cycles | CFU v2 Invoke cycles | Cycle reduction |
+| --- | ---: | ---: | ---: |
+| 0 | 3,357,402,003 | 2,617,906,469 | 22.026% |
+| 1 | 3,357,885,084 | 2,618,367,774 | 22.023% |
+| 2 | 3,356,457,416 | 2,617,009,529 | 22.031% |
+| 3 | 3,354,987,419 | 2,615,574,854 | 22.039% |
+| 4 | 3,354,856,498 | 2,615,405,682 | 22.041% |
+| **Total** | 16,781,588,420 | 13,084,264,308 | 22.032% |
+
+Both firmware builds passed all five golden checks. Legacy completed 178
+hardware writebacks per case. CFU v2 completed 50 FullyConnected and 128
+BatchMatMul jobs per case, for 890 total. Neither run fell back to the CPU.
+Total Invoke time decreased from 258.178 s to 201.296 s.
+The standalone board regression also passed 15 GEMM and 13 cache-coherence
+cases on this bitstream. The row-prefetch experiment was outside this A/B.
+
+| Board-test artifact | SHA-256 |
+| --- | --- |
+| Integrated bitstream | `15d46facd2219b06d2aabdc96ca7a14c6a3b53f45179ff96ba13de9efdb7c7e9` |
+| Legacy firmware | `80ca164063e0206cc15feebd43e4163f3c9b1768bd5a502b48429538201fb5c2` |
+| CFU v2 firmware | `a4a8734e9c5dba71649d3dec4520becf6d24313563819f3768ffbf12b6e82590` |
+
 ### Final Integration
 
 All members jointly verify FullyConnected and BatchMatMul acceleration, golden
