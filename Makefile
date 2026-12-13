@@ -1,11 +1,11 @@
 .DEFAULT_GOAL := sw_build
 
 VERILATOR ?= verilator
-.PHONY: prog run sw_build test test-rtl test-core2d test-host test-softmax test-uart test-postprocess test-writeback test-writeback-tile test-writeback-rows test-cfu-v2-encoding test-dcache test-cpu
+.PHONY: prog run sw_build test test-rtl test-core2d test-host test-softmax test-uart test-postprocess test-writeback test-writeback-tile test-writeback-rows test-cfu-v2-encoding test-dcache test-cpu test-add test-transpose-mean
 prog run sw_build:
 	$(MAKE) -C Platform $@
 
-test: test-rtl test-core2d test-host test-softmax test-uart test-postprocess test-writeback test-writeback-tile test-writeback-rows
+test: test-rtl test-core2d test-host test-softmax test-uart test-postprocess test-writeback test-writeback-tile test-writeback-rows test-add test-transpose-mean
 
 test-rtl:
 	@mkdir -p "$(CURDIR)/Platform/build"
@@ -170,3 +170,27 @@ test-cpu:
 			$(CPU_VERILATOR_SRCS) tests/cpu_bootrom_stub.v \
 			"$(CURDIR)/tests/cpu_core_test.cc"; \
 		"$$build_dir/VCPU" "$$build_dir/prog.bin"
+test-add:
+	@mkdir -p "$(CURDIR)/Platform/build"
+	@set -e; \
+		build_dir=$$(mktemp -d "$(CURDIR)/Platform/build/add_test.XXXXXX"); \
+		trap 'rm -rf "$$build_dir"' EXIT; \
+		$(CXX) -std=c++11 -O2 -UNDEBUG \
+			-IPlatform/sw/tflm_patches -Itflite-micro \
+			-Itflite-micro/third_party/gemmlowp \
+			tests/add_regression.cc \
+			tflite-micro/tensorflow/lite/kernels/internal/quantization_util.cc \
+			-o "$$build_dir/add_regression"; \
+		"$$build_dir/add_regression"
+
+test-transpose-mean:
+	@mkdir -p "$(CURDIR)/Platform/build"
+	@set -e; \
+		build_dir=$$(mktemp -d "$(CURDIR)/Platform/build/transpose_mean_test.XXXXXX"); \
+		trap 'rm -rf "$$build_dir"' EXIT; \
+		$(CXX) -std=c++11 -O2 -UNDEBUG \
+			-IPlatform/sw/tflm_patches -Itflite-micro \
+			-Itflite-micro/third_party/gemmlowp -Itflite-micro/third_party/ruy \
+			tests/transpose_mean_regression.cc \
+			-o "$$build_dir/transpose_mean_regression"; \
+		"$$build_dir/transpose_mean_regression"
