@@ -14,10 +14,13 @@ module Register #(parameter sp_init = 65536) (
 );
     reg [31:0] regs [0:31];
     
-    assign rd_data1_o = regs[rs1];
-    assign rd_data2_o = regs[rs2];
+    wire wb_fwd1 = wr_en && (rd != 5'd0) && (rd == rs1);
+    wire wb_fwd2 = wr_en && (rd != 5'd0) && (rd == rs2);
 
-    always @(negedge clk, negedge rst_n) begin
+    assign rd_data1_o = (rs1 == 5'd0) ? 32'd0 : (wb_fwd1 ? data_i : regs[rs1]);
+    assign rd_data2_o = (rs2 == 5'd0) ? 32'd0 : (wb_fwd2 ? data_i : regs[rs2]);
+
+    always @(posedge clk or negedge rst_n) begin
         if(~rst_n) begin
             regs[0] <= 0; regs[1] <= 0; regs[2] <= sp_init; regs[3] <= 0;
             regs[4] <= 0; regs[5] <= 0; regs[6] <= 0; regs[7] <= 0;
@@ -28,8 +31,8 @@ module Register #(parameter sp_init = 65536) (
             regs[24] <= 0; regs[25] <= 0; regs[26] <= 0; regs[27] <= 0;
             regs[28] <= 0; regs[29] <= 0; regs[30] <= 0; regs[31] <= 0;
         end
-        else if(wr_en)
-            regs[rd] <= (rd == 0) ? 0 : data_i;
+        else if(wr_en && (rd != 5'd0))
+            regs[rd] <= data_i;
     end
 
 endmodule

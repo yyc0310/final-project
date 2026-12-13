@@ -84,9 +84,25 @@ module CPU(
     wire [31:0] cpu_resolve_pc;
     wire [31:0] cpu_resolve_target;
 
+    // 2-stage async-assert, sync-deassert local reset tree for timing closure.
+    (* DONT_TOUCH = "TRUE" *) reg rst_s1;
+    (* DONT_TOUCH = "TRUE" *) reg rst_fe_n;
+    (* DONT_TOUCH = "TRUE" *) reg rst_be_n;
+    always @(posedge clk or negedge rst_n) begin
+        if (!rst_n) begin
+            rst_s1   <= 1'b0;
+            rst_fe_n <= 1'b0;
+            rst_be_n <= 1'b0;
+        end else begin
+            rst_s1   <= 1'b1;
+            rst_fe_n <= rst_s1;
+            rst_be_n <= rst_s1;
+        end
+    end
+
     Frontend_top u_Frontend (
         .clk              (clk),
-        .rst_n            (rst_n),
+        .rst_n            (rst_fe_n),
 
         .redirect_valid_i (cpu_redirect_valid),
         .redirect_pc_i    (cpu_redirect_pc),
@@ -115,7 +131,7 @@ module CPU(
 
     Backend_top u_Backend (
         .clk              (clk),
-        .rst_n            (rst_n),
+        .rst_n            (rst_be_n),
 
         .inst_rdy_i       (cpu_inst_rdy),
         .inst_pc_i        (cpu_inst_pc),
