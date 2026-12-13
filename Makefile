@@ -1,7 +1,7 @@
 .DEFAULT_GOAL := sw_build
 
 VERILATOR ?= verilator
-.PHONY: prog run sw_build test test-rtl test-core2d test-host test-softmax test-uart test-postprocess test-writeback test-writeback-tile test-writeback-rows test-cfu-v2-encoding
+.PHONY: prog run sw_build test test-rtl test-core2d test-host test-softmax test-uart test-postprocess test-writeback test-writeback-tile test-writeback-rows test-cfu-v2-encoding test-dcache test-cpu
 prog run sw_build:
 	$(MAKE) -C Platform $@
 
@@ -126,3 +126,47 @@ test-writeback-rows:
 			Platform/hw/srcs/npu_writeback_rows.v \
 			"$(CURDIR)/tests/npu_writeback_rows_test.cc"; \
 		"$$build_dir/Vnpu_writeback_rows"
+
+test-dcache:
+	@mkdir -p "$(CURDIR)/Platform/build"
+	@set -e; \
+		build_dir=$$(mktemp -d "$(CURDIR)/Platform/build/dcache_test.XXXXXX"); \
+		trap 'rm -rf "$$build_dir"' EXIT; \
+		$(VERILATOR) --cc --exe --build -j 2 -Wno-UNSIGNED \
+			-CFLAGS "-O2 -UNDEBUG" \
+			--Mdir "$$build_dir" --top-module dcache_pro \
+			Platform/hw/srcs/sources_1/imports/dcache_pro.v \
+			Platform/hw/srcs/sources_1/imports/way_32Bx1024.v \
+			Platform/hw/srcs/sources_1/imports/plru_3b.v \
+			Platform/hw/srcs/sources_1/imports/DistributedRAM.v \
+			Platform/hw/srcs/sources_1/imports/SDPBRAM.v \
+			Platform/hw/srcs/sources_1/imports/SDPBRAMD.v \
+			"$(CURDIR)/tests/dcache_pro_test.cc"; \
+		"$$build_dir/Vdcache_pro"
+
+CPU_VERILATOR_SRCS = $(filter-out \
+	Platform/hw/srcs/sources_1/imports/SoC.v \
+	Platform/hw/srcs/sources_1/imports/BootROM.v \
+	Platform/hw/srcs/sources_1/imports/SPBROM.v \
+	Platform/hw/srcs/sources_1/imports/dcache_axiBus_bridge.v \
+	Platform/hw/srcs/sources_1/imports/icache_axiBus_bridge.v,\
+	$(sort $(wildcard Platform/hw/srcs/sources_1/imports/*.v) $(wildcard Platform/hw/srcs/sources_1/imports/*.sv)))
+
+test-cpu:
+	@mkdir -p "$(CURDIR)/Platform/build"
+	@set -e; \
+		build_dir=$$(mktemp -d "$(CURDIR)/Platform/build/cpu_test.XXXXXX"); \
+		trap 'rm -rf "$$build_dir"' EXIT; \
+		riscv64-unknown-elf-gcc -march=rv32im -mabi=ilp32 -O2 -nostdlib -ffreestanding \
+			-T tests/cpu_core.ld tests/cpu_core_crt0.S tests/cpu_core_prog.c \
+			-o "$$build_dir/prog.elf" -lgcc; \
+		riscv64-unknown-elf-objcopy -O binary "$$build_dir/prog.elf" "$$build_dir/prog.bin"; \
+		$(VERILATOR) --cc --exe --build -j 2 \
+			-Wno-UNSIGNED -Wno-WIDTHEXPAND -Wno-WIDTHTRUNC -Wno-CASEINCOMPLETE -Wno-LATCH -Wno-UNOPTFLAT \
+			-Wno-TIMESCALEMOD -Wno-CMPCONST \
+			-IPlatform/hw/srcs/sources_1 -IPlatform/hw/srcs/sources_1/imports \
+			-CFLAGS "-O2 -UNDEBUG" \
+			--Mdir "$$build_dir" --top-module CPU \
+			$(CPU_VERILATOR_SRCS) tests/cpu_bootrom_stub.v \
+			"$(CURDIR)/tests/cpu_core_test.cc"; \
+		"$$build_dir/VCPU" "$$build_dir/prog.bin"

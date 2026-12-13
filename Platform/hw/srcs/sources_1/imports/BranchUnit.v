@@ -15,20 +15,26 @@ module BranchUnit (
 // 4 bltu
 // 5 bgeu
 
-reg inst_br_taken;
-always @(*)begin
-    case(cmp_op)
-        3'b000: inst_br_taken = (is_br & (reg_rd_data1 == reg_rd_data2)) | is_j; // beq
-        3'b001: inst_br_taken = (is_br & (reg_rd_data1 != reg_rd_data2)) | is_j; // bne
-        3'b010: inst_br_taken = (is_br & (reg_rd_data1 < reg_rd_data2)) | is_j; // blt
-        3'b011: inst_br_taken = (is_br & (reg_rd_data1 >= reg_rd_data2)) | is_j; // bge
-        3'b100: inst_br_taken = (is_br & ($unsigned(reg_rd_data1) < $unsigned(reg_rd_data2))) | is_j; // bltu
-        3'b101: inst_br_taken = (is_br & ($unsigned(reg_rd_data1) >= $unsigned(reg_rd_data2))) | is_j; // bgeu
-        default: inst_br_taken = 0; // default case
+wire eq = (reg_rd_data1 == reg_rd_data2);
+wire is_unsigned = cmp_op[2];
+wire signed [32:0] op1_ext = {is_unsigned ? 1'b0 : reg_rd_data1[31], reg_rd_data1};
+wire signed [32:0] op2_ext = {is_unsigned ? 1'b0 : reg_rd_data2[31], reg_rd_data2};
+wire lt = (op1_ext < op2_ext);
+
+reg cond_met;
+always @(*) begin
+    case (cmp_op)
+        3'b000:  cond_met = eq;   // beq
+        3'b001:  cond_met = ~eq;  // bne
+        3'b010,
+        3'b100:  cond_met = lt;   // blt / bltu
+        3'b011,
+        3'b101:  cond_met = ~lt;  // bge / bgeu
+        default: cond_met = 1'b0;
     endcase
 end
 
-assign br_taken = inst_br_taken;
+assign br_taken = (cmp_op <= 3'b101) ? ((is_br & cond_met) | is_j) : 1'b0;
 
 
 endmodule

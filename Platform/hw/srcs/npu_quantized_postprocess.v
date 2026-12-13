@@ -21,11 +21,14 @@ module npu_quantized_postprocess (
     output reg signed [7:0] out_data
 );
     reg [4:0] valid;
-    reg signed [31:0] biased_sum, shifted_sum, high_mul;
+    reg signed [31:0] biased_sum, shifted_sum, shifted_hm;
     reg signed [31:0] multiplier [0:1];
     reg signed [63:0] product;
     reg [4:0] left_shift;
-    reg [4:0] right_shift [0:3];
+    reg [4:0] right_shift [0:1];
+    reg [4:0] right_shift_s2;
+    reg [31:0] mask_s2;
+    reg round_up;
     reg [23:0] output_params [0:3];
     integer stage;
 
@@ -33,19 +36,21 @@ module npu_quantized_postprocess (
     assign in_ready = !out_valid || out_ready;
     assign out_valid = valid[4];
 
-    // For a nonnegative multiplier, floor((product + 2^30) / 2^31)
+    // Stage 3->4: For a nonnegative multiplier, floor((product + 2^30) / 2^31)
     // is equivalent to gemmlowp's signed nudge and truncating division.
     wire signed [63:0] nudged_product = product + 64'sd1073741824;
-    wire [31:0] mask = (32'd1 << right_shift[3]) - 32'd1;
-    wire [31:0] remainder = $unsigned(high_mul) & mask;
-    wire [31:0] threshold = (mask >> 1) + {31'd0, high_mul[31]};
-    wire signed [31:0] rounded =
-        (high_mul >>> right_shift[3]) + (remainder > threshold ? 32'sd1 : 32'sd0);
+    wire signed [31:0] hm_next = nudged_product[62:31];
+    wire [31:0] rem_s3 = $unsigned(hm_next) & mask_s2;
+    wire [31:0] thr_s3 = (mask_s2 >> 1) + {31'd0, hm_next[31]};
+
+    // Stage 4->5: Add round_up, output offset, and clamp to [lower, upper].
     wire signed [7:0] offset = output_params[3][23:16];
     wire signed [7:0] lower = output_params[3][15:8];
     wire signed [7:0] upper = output_params[3][7:0];
+    wire signed [32:0] rounded_s4 =
+        $signed({shifted_hm[31], shifted_hm}) + (round_up ? 33'sd1 : 33'sd0);
     wire signed [32:0] adjusted =
-        $signed({rounded[31], rounded}) + $signed({{25{offset[7]}}, offset});
+        rounded_s4 + $signed({{25{offset[7]}}, offset});
     wire signed [32:0] lower_extended = {{25{lower[7]}}, lower};
     wire signed [32:0] upper_extended = {{25{upper[7]}}, upper};
 
@@ -64,10 +69,16 @@ module npu_quantized_postprocess (
 
             shifted_sum <= biased_sum <<< left_shift;
             multiplier[1] <= multiplier[0];
+            right_shift[1] <= right_shift[0];
+
             product <= shifted_sum * multiplier[1];
-            high_mul <= nudged_product[62:31];
+            right_shift_s2 <= right_shift[1];
+            mask_s2 <= (32'd1 << right_shift[1]) - 32'd1;
+
+            shifted_hm <= hm_next >>> right_shift_s2;
+            round_up <= (rem_s3 > thr_s3);
+
             for (stage = 1; stage < 4; stage = stage + 1) begin
-                right_shift[stage] <= right_shift[stage - 1];
                 output_params[stage] <= output_params[stage - 1];
             end
 

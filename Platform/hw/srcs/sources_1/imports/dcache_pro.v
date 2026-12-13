@@ -1,491 +1,500 @@
 `timescale 1ns / 1ps
-//////////////////////////////////////////////////////////////////////////////////
-// Company: 
-// Engineer: 
-// 
-// Create Date: 2025/11/07 00:36:46
-// Design Name: 
-// Module Name: dcache_pro
-// Project Name: 
-// Target Devices: 
-// Tool Versions: 
-// Description: 
-// 
-// Dependencies: 
-// 
-// Revision:
-// Revision 0.01 - File Created
-// Additional Comments:
-// 
-//////////////////////////////////////////////////////////////////////////////////
 
+// 128 KiB 4-way set-associative D-Cache (1024 sets x 4 ways x 32 B) with
+// synchronous BRAM tags & data arrays and 3-bit Tree-PLRU replacement.
+module dcache_pro (
+    input         clk,
+    input         rst_n,
 
-module dcache_pro(
-    input clk,
-    input rst_n,
-    
-	// cpu interface //
-	input [31:0] cpu_daddr_i,
-    input [31:0]cpu_data_i,
-    input [3:0]mask_i,
-    input cpu_req_wr,
-    input cpu_req_rd,
-	output reg [31:0]cpu_data_o,
-    output dcache_rdy_o,
-	output reg dcache_data_vld_o,
-	output reg [1:0]d_exception,
-	output hit_o, // combinational hit/miss for this cycle's request -- for the future MEM stage's hit=no-stall/miss=stall logic
-	
-	// MMU interface
-	input invalidate_i,
-	input flush_i,
-	input writeback_i,
-	input clean_all_i,       // fence.i: write back every dirty line (level, held until clean_done_o)
-	output clean_done_o,     // one-cycle pulse when the whole-cache writeback walk has finished
-	
-	// mem interface //
-	output reg [31:0] mem_addr,
-	// AR, R
-    input rm_rdy,
-	input [255:0]rm_data,
-	input rm_success,
-	input rm_complete,
-	output reg rm_vld,
-	
-	// AW, W
-	input wm_rdy,
-    output reg [255:0]wm_data,
-    output reg wm_vld,
-    
-    //B
-    input wm_success,
-    input wm_complete 
-);  
-    
-    // cpu valid
-	reg data_vld;
-	
-	// way parameter //
-	wire [17:0] tag_0,tag_1;
-    reg [1:0]cpu_wr;
-    reg [1:0]mem_wr;  
-	reg [1:0]wr_vld;
-	reg [1:0]wr_dty;
-	reg vld_i;
-	reg dty_i;
-	wire dty_0,dty_1;
-    reg [17:0]cache_tag_i;
-    reg [8:0]cache_idx_i;
-    reg [2:0]cache_ofs_i; 
-	reg [3:0]cache_mask;
-    reg [31:0]cache_cpu_data_i;
-    reg [255:0]cache_mem_data_i;
-    wire [17:0]tag_i;
-    wire [8:0]idx_i;
-    wire [2:0]word_ofs_i;
-    reg exception_laf;
-    reg exception_saf;
-    
-    
-    wire [31:0]cpu_data_o1,cpu_data_o0;
-    wire [255:0]mem_data_o1,mem_data_o0;
-	
-	// hold signal //
-	reg hold_cpu_wr;
-    reg [17:0]hold_tag_i;
-    reg [8:0]hold_idx_i;
-    reg [2:0]hold_word_ofs;
-    reg [31:0]hold_data_i;
-    reg [3:0]hold_mask;
-    reg hold_match0;
-    reg hold_match1;
-    reg hold_wb;
-	reg hold_flush;
-	reg [17:0]hold_tag0;
-	reg [17:0]hold_tag1;
-	
-	// decode address
-	assign {tag_i, idx_i, word_ofs_i} = cpu_daddr_i[31:2];
-	
-    // replacement related parameter  //
-    wire lru;
-	reg do_lru;
-    wire is_dty = lru ? dty_1 : dty_0;
+    // CPU / MEM interface
+    input  [31:0] cpu_daddr_i,
+    input  [31:0] cpu_data_i,
+    input  [ 3:0] mask_i,
+    input         cpu_req_wr,
+    input         cpu_req_rd,
+    output reg [31:0] cpu_data_o,
+    output        dcache_rdy_o,
+    output        dcache_data_vld_o,
+    output reg [1:0] d_exception,
+    output        hit_o,
 
-    // hit_miss & replacement policy //
-    reg data_o_sel;
-	wire vld_0,vld_1;
-    wire match1 = vld_1 & (tag_i == tag_1);
-    wire match0 = vld_0 & (tag_i == tag_0);
-	wire match = match0 | match1;
-	wire comp_mode = cpu_req_rd | cpu_req_wr;
-    wire hit =  comp_mode & match;
-    assign hit_o = hit;
-	
-    
-    // FSM parameter //
-    parameter IDLE = 0;//000   
-	parameter WM = 1;  //001    // 
-	parameter WMEND = 2;//010
-	parameter RM = 3;   //011
-	parameter RMEND = 4;//100
-	parameter EXC = 5;  //101
-	parameter RECOMP = 6;//110  // Recompare when miss
-	parameter CL_SCAN = 7;      // fence.i walk: look for a dirty way at walk_idx
-	parameter CL_WM = 8;        // fence.i walk: write that line to memory
-	parameter CL_WMEND = 9;     // fence.i walk: wait for the write response, then clear dirty
-	parameter CL_DONE = 10;     // fence.i walk: all 512 sets clean
+    // MMU / CMO interface
+    input         invalidate_i,
+    input         flush_i,
+    input         writeback_i,
+    input         clean_all_i,
+    output        clean_done_o,
 
-    reg [3:0]cs, ns;
+    // Memory bus interface
+    output reg [31:0]  mem_addr,
+    input              rm_rdy,
+    input      [255:0] rm_data,
+    input              rm_success,
+    input              rm_complete,
+    output reg         rm_vld,
 
-	// fence.i whole-cache writeback walk state
-	reg [8:0]walk_idx;
-	reg walk_way;
-	reg [17:0]walk_tag;
-	wire walk_dty0 = vld_0 & dty_0;
-	wire walk_dty1 = vld_1 & dty_1;
-	assign clean_done_o = (cs == CL_DONE);
+    input              wm_rdy,
+    output reg [255:0] wm_data,
+    output reg         wm_vld,
+    input              wm_success,
+    input              wm_complete
+);
+    localparam [3:0] IDLE     = 4'd0,
+                     TAG_CHK  = 4'd1,
+                     WM       = 4'd2,
+                     WMEND    = 4'd3,
+                     RM       = 4'd4,
+                     RMEND    = 4'd5,
+                     RECOMP   = 4'd6,
+                     CBO_DONE = 4'd7,
+                     CL_READ  = 4'd8,
+                     CL_SCAN  = 4'd9,
+                     CL_WM    = 4'd10,
+                     CL_WMEND = 4'd11,
+                     CL_DONE  = 4'd12;
 
-	always@(posedge clk or negedge rst_n)begin
-		if(!rst_n)begin
-			walk_idx <= 0;
-			walk_way <= 0;
-			walk_tag <= 0;
-		end
-		else if(cs == IDLE)
-			walk_idx <= 0;
-		else if(cs == CL_SCAN)begin
-			if(walk_dty0 | walk_dty1)begin
-				walk_way <= ~walk_dty0;
-				walk_tag <= walk_dty0 ? tag_0 : tag_1;
-			end
-			else
-				walk_idx <= walk_idx + 1;
-		end
-	end
-    //reg skip_wb;
-	
-	// signal hold //
-	always@(posedge clk or negedge rst_n)begin
-		if(!rst_n)begin
-			hold_tag0        <= 0;
-			hold_tag1        <= 0;
-			hold_cpu_wr      <= 0;
-			hold_tag_i       <= 0;
-			hold_idx_i       <= 0;
-			hold_word_ofs	 <= 0;
-			hold_data_i      <= 0;
-			hold_flush       <= 0;
-			hold_wb          <= 0;
-			hold_mask        <= 0;
-			hold_match0      <= 0;
-            hold_match1      <= 0;end
-		else if(cs == IDLE)begin 
-			hold_tag0        <= tag_0;
-			hold_tag1        <= tag_1;
-			hold_cpu_wr      <=  cpu_req_wr;
-            hold_tag_i       <=  tag_i;
-            hold_idx_i       <=  idx_i;
-            hold_word_ofs    <=  word_ofs_i;
-            hold_data_i      <=  cpu_data_i;
-			hold_flush       <=  flush_i;
-            hold_wb          <=  writeback_i;
-            hold_mask        <=  mask_i; 
-            hold_match0      <= match0;
-            hold_match1      <= match1;end
+    reg [3:0] cs, ns;
+
+    // Address decomposition: 17-bit tag | 10-bit index | 3-bit word | 2-bit byte
+    wire [16:0] tag_i;
+    wire [ 9:0] idx_i;
+    wire [ 2:0] word_ofs_i;
+    assign {tag_i, idx_i, word_ofs_i} = cpu_daddr_i[31:2];
+
+    // Edge-detect level-held CMO signals from mmu.v so one CMO never re-fires
+    wire cbo_req_level = flush_i | writeback_i | invalidate_i;
+    reg  cbo_seen;
+    wire cbo_req_edge  = cbo_req_level & ~cbo_seen;
+
+    // Latched request state
+    reg [16:0] hold_tag_i;
+    reg [ 9:0] hold_idx_i;
+    reg [ 2:0] hold_word_ofs;
+    reg [31:0] hold_data_i;
+    reg [ 3:0] hold_mask;
+    reg        hold_cpu_rd, hold_cpu_wr;
+    reg        hold_flush, hold_wb, hold_inv;
+
+    // Replacement / eviction / fill state
+    reg [ 1:0] evict_way_r;
+    reg [16:0] evict_tag_r;
+    reg [ 2:0] hold_plru_r;
+    reg [255:0] wm_data_r;
+    reg [31:0] fill_word_r;
+
+    // fence.i whole-cache walk state
+    reg [ 9:0] walk_idx;
+    reg [ 1:0] walk_way;
+    reg [16:0] walk_tag;
+
+    // Way array wires
+    wire [16:0]  way_tag [0:3];
+    wire         way_vld [0:3];
+    wire         way_dty [0:3];
+    wire [31:0]  way_cpu_data [0:3];
+    wire [255:0] way_mem_data [0:3];
+
+    reg  [ 3:0] cpu_wr, mem_wr, wr_vld, wr_dty;
+    reg         vld_i, dty_i;
+    reg  [16:0] cache_tag_i;
+    reg  [ 9:0] cache_idx_i;
+    reg  [ 2:0] cache_ofs_i;
+    reg  [ 3:0] cache_mask;
+    reg  [31:0] cache_cpu_data_i;
+    reg  [255:0] cache_mem_data_i;
+
+    reg         plru_we;
+    reg  [ 2:0] plru_old_i;
+    reg  [ 1:0] plru_used_way_i;
+    wire [ 2:0] plru_q;
+
+    // Combinational match & victim logic (evaluated in TAG_CHK / CL_SCAN)
+    wire [3:0] match = {
+        way_vld[3] & (way_tag[3] == hold_tag_i),
+        way_vld[2] & (way_tag[2] == hold_tag_i),
+        way_vld[1] & (way_tag[1] == hold_tag_i),
+        way_vld[0] & (way_tag[0] == hold_tag_i)
+    };
+    wire [3:0] vld_vec = {way_vld[3], way_vld[2], way_vld[1], way_vld[0]};
+    wire [3:0] dty_vec = {way_dty[3], way_dty[2], way_dty[1], way_dty[0]};
+    wire       hit_any = |match;
+    wire       hit_dirty = |(match & dty_vec);
+
+    reg [1:0] hit_way;
+    always @(*) begin
+        if (match[0])      hit_way = 2'd0;
+        else if (match[1]) hit_way = 2'd1;
+        else if (match[2]) hit_way = 2'd2;
+        else               hit_way = 2'd3;
     end
-    
-    // state control //
-    always@(posedge clk or negedge rst_n)begin //state update
-        if(!rst_n)
+
+    // Victim selection: prefer first invalid way, otherwise 3-bit Tree-PLRU
+    reg [1:0] victim_way;
+    always @(*) begin
+        if (!vld_vec[0])      victim_way = 2'd0;
+        else if (!vld_vec[1]) victim_way = 2'd1;
+        else if (!vld_vec[2]) victim_way = 2'd2;
+        else if (!vld_vec[3]) victim_way = 2'd3;
+        else begin
+            if (!plru_q[0])
+                victim_way = plru_q[1] ? 2'd1 : 2'd0;
+            else
+                victim_way = plru_q[2] ? 2'd3 : 2'd2;
+        end
+    end
+    wire victim_dirty = vld_vec[victim_way] & dty_vec[victim_way];
+
+    // fence.i dirty scan
+    wire [3:0] walk_dty = vld_vec & dty_vec;
+    reg  [1:0] walk_first_dirty_way;
+    always @(*) begin
+        if (walk_dty[0])      walk_first_dirty_way = 2'd0;
+        else if (walk_dty[1]) walk_first_dirty_way = 2'd1;
+        else if (walk_dty[2]) walk_first_dirty_way = 2'd2;
+        else                  walk_first_dirty_way = 2'd3;
+    end
+
+    assign clean_done_o = (cs == CL_DONE);
+    assign dcache_rdy_o = (cs == IDLE);
+    assign hit_o = (cs == TAG_CHK) & ~hold_inv & ~hold_flush & ~hold_wb & hit_any;
+
+    wire tag_chk_completes =
+        hold_inv ||
+        ((hold_flush || hold_wb) && !hit_dirty) ||
+        (!hold_inv && !hold_flush && !hold_wb && hit_any);
+
+    assign dcache_data_vld_o =
+        ((cs == TAG_CHK) && tag_chk_completes) ||
+        (cs == RECOMP) ||
+        (cs == CBO_DONE);
+
+    always @(*) begin
+        if (cs == RECOMP)
+            cpu_data_o = fill_word_r;
+        else if (match[3])
+            cpu_data_o = way_cpu_data[3];
+        else if (match[2])
+            cpu_data_o = way_cpu_data[2];
+        else if (match[1])
+            cpu_data_o = way_cpu_data[1];
+        else
+            cpu_data_o = way_cpu_data[0];
+    end
+
+    // State register
+    always @(posedge clk or negedge rst_n) begin
+        if (!rst_n)
             cs <= IDLE;
         else
             cs <= ns;
     end
-    
-	// state transfer //
-    always@(*)begin
+
+    // Next-state logic
+    always @(*) begin
         ns = IDLE;
-		case(cs)
-			IDLE :  if(clean_all_i)
-						ns = CL_SCAN;
-					else if(flush_i | writeback_i)begin
-						ns = (match1 & dty_1 | match0 & dty_0) ? WM : IDLE;
-					end
-					else if(invalidate_i | hit | !comp_mode ) begin
-						ns = IDLE;
-					end
-					else if(is_dty)
-						ns = WM;
-					else
-						ns = RM;
-			WM : 	if(wm_rdy)
-						ns = WMEND;
-					else
-						ns = WM;
-			WMEND: 	if(wm_complete & wm_success)begin //update cache block&status
-						ns = (hold_wb | hold_flush) ? IDLE : RM;
-					end
-				    else if(wm_complete & ~wm_success)
-				        ns = IDLE;
-					else
-						ns = WMEND;
-			RM : 	if(rm_rdy)
-						ns = RMEND;
-					else
-						ns = RM;
-			RMEND : if(rm_complete)begin
-						ns = rm_success ? RECOMP : IDLE;
-					end
-					else 
-						ns = RMEND;
-			RECOMP: begin
-			            ns = IDLE;
-			        end               
-			CL_SCAN:if(walk_dty0 | walk_dty1)
-						ns = CL_WM;
-					else if(walk_idx == 9'd511)
-						ns = CL_DONE;
-					else
-						ns = CL_SCAN;
-			CL_WM : if(wm_rdy)
-						ns = CL_WMEND;
-					else
-						ns = CL_WM;
-			CL_WMEND: if(wm_complete)   // rescan the same set: the other way may be dirty too
-						ns = CL_SCAN;
-					else
-						ns = CL_WMEND;
-			CL_DONE: ns = IDLE;
-			default:ns = IDLE;
-		endcase
-	end
-
-    always@(*)begin
-		data_vld = 0;
-        do_lru = 0;
-        vld_i = 0;
-        wr_vld = 2'b00;
-        cpu_wr = 2'b00;
-        dty_i = 0;
-        wr_dty = 2'b00;
-        mem_wr = 2'b00;
-        {exception_saf,exception_laf} = 0;
-		case(cs)
-			IDLE :  if(flush_i | writeback_i)begin
-						wr_vld = flush_i ? {match1& ~dty_1,match0& ~dty_0} : 2'b00;
-						data_vld = ns == IDLE;
-					end
-					else if(invalidate_i) begin
-                        wr_vld = {match1,match0};
-						wr_dty = {match1,match0};
-						data_vld = 1;
-					end
-					// else if(writeback_i) begin
-						// ns = (match1 & dty_1 | match0 & dty_0) ? WM : IDLE;
-					// end
-					else if(hit)begin
-						do_lru = 1;
-						cpu_wr = {cpu_req_wr & match1,cpu_req_wr & match0};
-						dty_i = cpu_req_wr;
-						wr_dty = cpu_wr;
-						data_vld = 1;
-					end
-			WMEND: 	if(wm_complete & wm_success)begin //update cache block&status
-						wr_dty = (hold_wb | hold_flush) ? {hold_match1, hold_match0} : {lru, ~lru};//lru ? 2'b10 : 2'b01;
-						wr_vld = {hold_match1 & hold_flush, hold_match0 & hold_flush};
-						//dty_i = 0;
-						data_vld = ns == IDLE;
-					end
-				    else if(wm_complete & ~wm_success)
-				        {exception_saf,exception_laf} = {hold_cpu_wr,~hold_cpu_wr};
-			RMEND : if(rm_complete & rm_success)begin
-					    mem_wr = {lru, ~lru};//lru ? 2'b10 : 2'b01;
-						wr_dty = mem_wr;
-						wr_vld = mem_wr;
-						vld_i = 1;
-					end
-				    else if(rm_complete & ~rm_success)
-				        {exception_saf,exception_laf} = {hold_cpu_wr,~hold_cpu_wr};
-			CL_WMEND: if(wm_complete)   // clear dirty even on a failed write, so the walk always terminates
-						wr_dty = {walk_way, ~walk_way};
-			RECOMP: begin
-                        //cpu_wr = {(hold_tag_i == tag_1) & hold_cpu_wr, (hold_tag_i == tag_0) & hold_cpu_wr};
-                        cpu_wr = {lru & hold_cpu_wr, ~lru & hold_cpu_wr};
-                        do_lru = 1;
-                        dty_i  = hold_cpu_wr;
-                        wr_dty = cpu_wr;
-						data_vld = 1;
-			        end            
-		endcase
-	end
-	
-	always@(posedge clk or negedge rst_n)begin
-	   if(!rst_n)begin
-            d_exception <= 0;
-	   end
-	   else begin
-	       d_exception <= {exception_saf,exception_laf};
-	   end
-	end
-
-    
-	// Define cache input
-	always@(*)begin
-		if(cs == IDLE)begin
-			cache_tag_i = tag_i;
-			cache_idx_i = idx_i;
-			cache_ofs_i = word_ofs_i;
-			cache_mask = mask_i;
-			cache_mem_data_i = rm_data;
-			cache_cpu_data_i = cpu_data_i;end
-		else if(cs == WM)begin //RO cache, tag & data
-			cache_tag_i = hold_tag_i;
-			cache_idx_i = hold_idx_i;
-			cache_ofs_i = 0;
-			cache_mask = 0;
-			cache_mem_data_i = rm_data;
-			cache_cpu_data_i = 0;end
-		else if(cs == WMEND)begin
-			cache_tag_i = hold_tag_i;
-			cache_idx_i = hold_idx_i;
-			cache_ofs_i = 0;
-			cache_mem_data_i = rm_data;
-			cache_mask = 0;
-			cache_cpu_data_i = 0;end
-		else if(cs == RM)begin
-			cache_tag_i = hold_tag_i;
-			cache_idx_i = hold_idx_i;
-			cache_ofs_i = 0;
-			cache_mem_data_i = rm_data;
-			cache_mask = 0;
-			cache_cpu_data_i = 0;end
-		else if(cs == RMEND)begin
-			cache_tag_i = hold_tag_i;
-			cache_idx_i = hold_idx_i;
-			cache_ofs_i = 0;
-			cache_mask = 0;
-			cache_mem_data_i = rm_data;
-			cache_cpu_data_i = 0;end	
-		else if(cs == CL_SCAN || cs == CL_WM || cs == CL_WMEND)begin
-			cache_tag_i = walk_tag;
-			cache_idx_i = walk_idx;
-			cache_ofs_i = 0;
-			cache_mask = 0;
-			cache_mem_data_i = rm_data;
-			cache_cpu_data_i = 0;end
-		else if(cs == RECOMP)begin
-			cache_tag_i = hold_tag_i;
-			cache_idx_i = hold_idx_i;
-			cache_ofs_i = hold_word_ofs;
-			cache_mask = hold_mask;
-			cache_mem_data_i = rm_data;
-			cache_cpu_data_i = hold_data_i;end
-		else begin
-			cache_tag_i = 0;
-			cache_idx_i = 0;
-			cache_ofs_i = 0;
-			cache_mask = 0;
-			cache_mem_data_i = rm_data;
-			cache_cpu_data_i = 0;end	
-	end
-	
-	
-	// WM/RM setting
-	always@(*)begin
-       rm_vld = 0;
-       wm_vld = 0;
-       wm_data = 0;
-       mem_addr = 0;
-	   if(cs == WM)begin
-	       wm_vld = 1;
-			if(hold_flush | hold_wb)begin
-			   wm_data = hold_match1 ? mem_data_o1 : mem_data_o0;
-			   //mem_addr = {hold_match1 ? tag_1 : tag_0, hold_idx_i,5'd0};
-			   mem_addr = {hold_match1 ? hold_tag1 : hold_tag0, hold_idx_i,5'd0};
-			end
-			else begin
-			   wm_data = lru ? mem_data_o1 : mem_data_o0;
-			   //mem_addr = {lru? tag_1 : tag_0, hold_idx_i,5'd0};
-			   mem_addr = {lru? hold_tag1 : hold_tag0, hold_idx_i,5'd0};
-			end
-	   end
-	   else if(cs == CL_WM)begin
-	       wm_vld = 1;
-	       wm_data = walk_way ? mem_data_o1 : mem_data_o0;
-	       mem_addr = {walk_tag, walk_idx, 5'd0};
-	   end
-	   else if(cs == RM)begin
-	       rm_vld = 1;
-	       mem_addr = {hold_tag_i,hold_idx_i,5'd0};
-	   end
+        case (cs)
+            IDLE: begin
+                if (clean_all_i)
+                    ns = CL_READ;
+                else if (cbo_req_edge || cpu_req_rd || cpu_req_wr)
+                    ns = TAG_CHK;
+                else
+                    ns = IDLE;
+            end
+            TAG_CHK: begin
+                if (hold_inv)
+                    ns = IDLE;
+                else if (hold_flush || hold_wb)
+                    ns = hit_dirty ? WM : IDLE;
+                else if (hit_any)
+                    ns = IDLE;
+                else if (victim_dirty)
+                    ns = WM;
+                else
+                    ns = RM;
+            end
+            WM: begin
+                ns = wm_rdy ? WMEND : WM;
+            end
+            WMEND: begin
+                if (wm_complete && wm_success)
+                    ns = (hold_wb || hold_flush) ? CBO_DONE : RM;
+                else if (wm_complete && !wm_success)
+                    ns = IDLE;
+                else
+                    ns = WMEND;
+            end
+            CBO_DONE: begin
+                ns = IDLE;
+            end
+            RM: begin
+                ns = rm_rdy ? RMEND : RM;
+            end
+            RMEND: begin
+                if (rm_complete)
+                    ns = rm_success ? RECOMP : IDLE;
+                else
+                    ns = RMEND;
+            end
+            RECOMP: begin
+                ns = IDLE;
+            end
+            CL_READ: begin
+                ns = CL_SCAN;
+            end
+            CL_SCAN: begin
+                if (|walk_dty)
+                    ns = CL_WM;
+                else if (walk_idx == 10'd1023)
+                    ns = CL_DONE;
+                else
+                    ns = CL_READ;
+            end
+            CL_WM: begin
+                ns = wm_rdy ? CL_WMEND : CL_WM;
+            end
+            CL_WMEND: begin
+                ns = wm_complete ? CL_READ : CL_WMEND;
+            end
+            CL_DONE: begin
+                ns = IDLE;
+            end
+            default: ns = IDLE;
+        endcase
     end
 
-	// output logic
-    assign dcache_rdy_o = (cs == IDLE);
-    
-    // always@(posedge clk or negedge rst_n)begin
-        // if(!rst_n)
-            // data_o_sel <= 0;
-        // else 
-			// data_o_sel <= match1;
-    // end
-    
-    always@(*)begin
-            cpu_data_o = match1 ? cpu_data_o1 : cpu_data_o0;
-    end
-	
-	always@(posedge clk or negedge rst_n)begin
-		if(!rst_n)
-			dcache_data_vld_o <= 0;
-		else
-			dcache_data_vld_o <= data_vld; 
-	end
-    
+    // Sequential capture & tracking registers
+    always @(posedge clk or negedge rst_n) begin
+        if (!rst_n) begin
+            cbo_seen      <= 1'b0;
+            hold_tag_i    <= 17'd0;
+            hold_idx_i    <= 10'd0;
+            hold_word_ofs <= 3'd0;
+            hold_data_i   <= 32'd0;
+            hold_mask     <= 4'd0;
+            hold_cpu_rd   <= 1'b0;
+            hold_cpu_wr   <= 1'b0;
+            hold_flush    <= 1'b0;
+            hold_wb       <= 1'b0;
+            hold_inv      <= 1'b0;
+            evict_way_r   <= 2'd0;
+            evict_tag_r   <= 17'd0;
+            hold_plru_r   <= 3'd0;
+            wm_data_r     <= 256'd0;
+            fill_word_r   <= 32'd0;
+            walk_idx      <= 10'd0;
+            walk_way      <= 2'd0;
+            walk_tag      <= 17'd0;
+            d_exception   <= 2'd0;
+        end else begin
+            if (!cbo_req_level)
+                cbo_seen <= 1'b0;
+            else if ((cs == IDLE) && !clean_all_i && cbo_req_edge)
+                cbo_seen <= 1'b1;
 
-    
-    // instance construction //
-    lru_1b lru_arr(clk, do_lru, cache_idx_i, lru);
-	
-    way_32Bx512 way0(
-        .clk(clk),
-        .cpu_wr(cpu_wr[0]),
-        .mem_wr(mem_wr[0]),
-		.wr_vld(wr_vld[0]),
-		.wr_dty(wr_dty[0]),
-		.vld_i(vld_i),
-		.dty_i(dty_i),
-        .mask(cache_mask),
-        .tag_i(cache_tag_i),
-        .index(cache_idx_i),
-        .word_offset(cache_ofs_i),
-        .cpu_data_i(cache_cpu_data_i),
-        .mem_data_i(cache_mem_data_i),
-        .cpu_data_o(cpu_data_o0),
-        .mem_data_o(mem_data_o0),
-        .vld_o(vld_0),
-        .dty_o(dty_0),
-        .tag_o(tag_0)
+            d_exception <= 2'd0;
+
+            case (cs)
+                IDLE: begin
+                    if (clean_all_i) begin
+                        walk_idx <= 10'd0;
+                    end else if (cbo_req_edge || cpu_req_rd || cpu_req_wr) begin
+                        hold_tag_i    <= tag_i;
+                        hold_idx_i    <= idx_i;
+                        hold_word_ofs <= word_ofs_i;
+                        hold_data_i   <= cpu_data_i;
+                        hold_mask     <= mask_i;
+                        hold_cpu_rd   <= cbo_req_edge ? 1'b0 : cpu_req_rd;
+                        hold_cpu_wr   <= cbo_req_edge ? 1'b0 : cpu_req_wr;
+                        hold_flush    <= flush_i & cbo_req_edge;
+                        hold_wb       <= writeback_i & cbo_req_edge;
+                        hold_inv      <= invalidate_i & cbo_req_edge;
+                    end
+                end
+                TAG_CHK: begin
+                    if (hold_flush || hold_wb) begin
+                        if (hit_dirty) begin
+                            evict_way_r <= hit_way;
+                            evict_tag_r <= hold_tag_i;
+                            wm_data_r   <= way_mem_data[hit_way];
+                        end
+                    end else if (!hold_inv && !hit_any) begin
+                        evict_way_r <= victim_way;
+                        hold_plru_r <= plru_q;
+                        if (victim_dirty) begin
+                            evict_tag_r <= way_tag[victim_way];
+                            wm_data_r   <= way_mem_data[victim_way];
+                        end
+                    end
+                end
+                WMEND: begin
+                    if (wm_complete && !wm_success)
+                        d_exception <= {hold_cpu_wr, ~hold_cpu_wr};
+                end
+                RMEND: begin
+                    if (rm_complete && rm_success)
+                        fill_word_r <= rm_data[hold_word_ofs * 32 +: 32];
+                    else if (rm_complete && !rm_success)
+                        d_exception <= {hold_cpu_wr, ~hold_cpu_wr};
+                end
+                CL_SCAN: begin
+                    if (|walk_dty) begin
+                        walk_way  <= walk_first_dirty_way;
+                        walk_tag  <= way_tag[walk_first_dirty_way];
+                        wm_data_r <= way_mem_data[walk_first_dirty_way];
+                    end else if (walk_idx != 10'd1023) begin
+                        walk_idx <= walk_idx + 10'd1;
+                    end
+                end
+                default: ;
+            endcase
+        end
+    end
+
+    // Array control & write-enable logic
+    always @(*) begin
+        cpu_wr           = 4'b0000;
+        mem_wr           = 4'b0000;
+        wr_vld           = 4'b0000;
+        wr_dty           = 4'b0000;
+        vld_i            = 1'b0;
+        dty_i            = 1'b0;
+        cache_tag_i      = hold_tag_i;
+        cache_idx_i      = hold_idx_i;
+        cache_ofs_i      = hold_word_ofs;
+        cache_mask       = hold_mask;
+        cache_cpu_data_i = hold_data_i;
+        cache_mem_data_i = rm_data;
+        plru_we          = 1'b0;
+        plru_old_i       = plru_q;
+        plru_used_way_i  = hit_way;
+
+        case (cs)
+            IDLE: begin
+                cache_idx_i      = clean_all_i ? 10'd0 : idx_i;
+                cache_ofs_i      = word_ofs_i;
+                cache_tag_i      = tag_i;
+                cache_mask       = 4'd0;
+                cache_cpu_data_i = 32'd0;
+            end
+            TAG_CHK: begin
+                if (hold_inv) begin
+                    wr_vld = match;
+                    wr_dty = match;
+                    vld_i  = 1'b0;
+                    dty_i  = 1'b0;
+                end else if (hold_flush || hold_wb) begin
+                    if (!hit_dirty && hold_flush) begin
+                        wr_vld = match;
+                        vld_i  = 1'b0;
+                    end
+                end else if (hit_any) begin
+                    plru_we         = 1'b1;
+                    plru_old_i      = plru_q;
+                    plru_used_way_i = hit_way;
+                    if (hold_cpu_wr) begin
+                        cpu_wr = match;
+                        wr_dty = match;
+                        dty_i  = 1'b1;
+                    end
+                end
+            end
+            WMEND: begin
+                if (wm_complete && wm_success) begin
+                    wr_dty = (4'b0001 << evict_way_r);
+                    dty_i  = 1'b0;
+                    if (hold_flush) begin
+                        wr_vld = (4'b0001 << evict_way_r);
+                        vld_i  = 1'b0;
+                    end
+                end
+            end
+            RMEND: begin
+                if (rm_complete && rm_success) begin
+                    mem_wr = (4'b0001 << evict_way_r);
+                    wr_vld = mem_wr;
+                    wr_dty = mem_wr;
+                    vld_i  = 1'b1;
+                    dty_i  = 1'b0;
+                end
+            end
+            RECOMP: begin
+                plru_we         = 1'b1;
+                plru_old_i      = hold_plru_r;
+                plru_used_way_i = evict_way_r;
+                if (hold_cpu_wr) begin
+                    cpu_wr = (4'b0001 << evict_way_r);
+                    wr_dty = cpu_wr;
+                    dty_i  = 1'b1;
+                end
+            end
+            CL_READ, CL_SCAN, CL_WM: begin
+                cache_idx_i = walk_idx;
+            end
+            CL_WMEND: begin
+                cache_idx_i = walk_idx;
+                if (wm_complete) begin
+                    wr_dty = (4'b0001 << walk_way);
+                    dty_i  = 1'b0;
+                end
+            end
+            default: ;
+        endcase
+    end
+
+    // Memory interface outputs
+    always @(*) begin
+        rm_vld   = 1'b0;
+        wm_vld   = 1'b0;
+        wm_data  = 256'd0;
+        mem_addr = 32'd0;
+        if (cs == WM) begin
+            wm_vld   = 1'b1;
+            wm_data  = wm_data_r;
+            mem_addr = {evict_tag_r, hold_idx_i, 5'd0};
+        end else if (cs == CL_WM) begin
+            wm_vld   = 1'b1;
+            wm_data  = wm_data_r;
+            mem_addr = {walk_tag, walk_idx, 5'd0};
+        end else if (cs == RM) begin
+            rm_vld   = 1'b1;
+            mem_addr = {hold_tag_i, hold_idx_i, 5'd0};
+        end
+    end
+
+    plru_3b plru_arr (
+        .clk        (clk),
+        .we         (plru_we),
+        .index      (cache_idx_i),
+        .old_plru_i (plru_old_i),
+        .used_way_i (plru_used_way_i),
+        .plru_o     (plru_q)
     );
-    
-    way_32Bx512 way1(
-        .clk(clk),
-        .cpu_wr(cpu_wr[1]),
-        .mem_wr(mem_wr[1]),
-		.wr_vld(wr_vld[1]),
-		.wr_dty(wr_dty[1]),
-		.vld_i(vld_i),
-		.dty_i(dty_i),
-        .mask(cache_mask),
-        .tag_i(cache_tag_i),
-        .index(cache_idx_i),
-        .word_offset(cache_ofs_i),
-        .cpu_data_i(cache_cpu_data_i),
-        .mem_data_i(cache_mem_data_i),
-        .cpu_data_o(cpu_data_o1),
-        .mem_data_o(mem_data_o1),
-        .vld_o(vld_1),
-        .dty_o(dty_1),
-        .tag_o(tag_1)
-    );
+
+    genvar w;
+    generate
+        for (w = 0; w < 4; w = w + 1) begin : gen_way
+            way_32Bx1024 u_way (
+                .clk         (clk),
+                .cpu_wr      (cpu_wr[w]),
+                .mem_wr      (mem_wr[w]),
+                .wr_vld      (wr_vld[w]),
+                .wr_dty      (wr_dty[w]),
+                .mask        (cache_mask),
+                .tag_i       (cache_tag_i),
+                .index       (cache_idx_i),
+                .word_offset (cache_ofs_i),
+                .cpu_data_i  (cache_cpu_data_i),
+                .mem_data_i  (cache_mem_data_i),
+                .vld_i       (vld_i),
+                .dty_i       (dty_i),
+                .cpu_data_o  (way_cpu_data[w]),
+                .mem_data_o  (way_mem_data[w]),
+                .vld_o       (way_vld[w]),
+                .dty_o       (way_dty[w]),
+                .tag_o       (way_tag[w])
+            );
+        end
+    endgenerate
+
 endmodule
