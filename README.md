@@ -726,6 +726,40 @@ cases on this bitstream. The row-prefetch experiment was outside this A/B.
 | Legacy firmware | `80ca164063e0206cc15feebd43e4163f3c9b1768bd5a502b48429538201fb5c2` |
 | CFU v2 firmware | `a4a8734e9c5dba71649d3dec4520becf6d24313563819f3768ffbf12b6e82590` |
 
+### 80 MHz timing closure and 128 KiB 4-way D-Cache board validation
+
+Commit `e00fb19` (`hw-v2.1-80mhz-128k-dcache`) closes CPU/NPU timing at
+80.000 MHz (`PLATFORM_CLOCK_HZ = 80000000u`) and upgrades `dcache_pro.v` to a
+128 KiB 4-way synchronous BRAM-tag PLRU cache without changing `build_SoC.tcl`,
+`.xdc`, `MMIO.bd`, `CSR.v`, or external `CPU`/`NPU` ports. See the
+[Member 1 handoff](docs/MEMBER1_HANDOFF.md) for architecture details,
+Verilator `test-dcache`/`test-cpu` results, and full build provenance.
+
+- **Vivado 2024.1 post-route @ 80.000 MHz**: `WNS = +0.162 ns`,
+  `WHS = +0.013 ns` (`clk_out2` hold `+0.097 ns`), `WPWS = +0.206 ns` (0
+  failing endpoints); Top SoC `36,814` LUTs (`58.07%`), `34,803` FFs (`27.45%`),
+  `82` BRAM tiles (`60.74%`), `136` DSP48E1s (`132` in `NPU`).
+- **G2/G3 board regression**: Passed 15 GEMM jobs (`MEMBER2 G2 PASS jobs=15`)
+  and 13 coherence jobs (`MEMBER2 G3 PASS total_jobs=28`, `MEMBER2 BOARD REGRESSION PASS`)
+  with zero mismatches or fallbacks.
+- **BERT-Medium 5-case validation (`t`)**: Passed 5/5 golden checks with 890/890
+  CFU v2 GEMM jobs (`FC=50`, `BMM=128` per case) and zero fallbacks.
+
+| Public case | 65 MHz / 32 KiB (`4384257`) | 80 MHz / 128 KiB (`e00fb19`) | Time at 80 MHz |
+| --- | ---: | ---: | ---: |
+| 0 | 2,617,906,469 | 2,558,439,390 | 31,980 ms |
+| 1 | 2,618,367,774 | 2,558,886,013 | 31,986 ms |
+| 2 | 2,617,009,529 | 2,557,384,783 | 31,967 ms |
+| 3 | 2,615,574,854 | 2,555,911,006 | 31,948 ms |
+| 4 | 2,615,405,682 | 2,556,112,840 | 31,951 ms |
+| **Total** | **13,084,264,308 (`201.296 s`)** | **12,786,734,032 (`159.834 s`)** | **-20.60% time (`1.259×`)** |
+
+| Board-test artifact (`e00fb19`) | Size (bytes) | SHA-256 |
+| --- | ---: | --- |
+| Bitstream (`Platform/build/out.bit`) | 3,825,888 | `4e279405683806fbb22db10706fbe17912b5649e4ac4f9843bda4a1d478ab4a7` |
+| G2/G3 firmware (`board-80mhz/main.bin`) | 116,316 | `ae4a2172e0de90586306fd55521163b820fe702b42b7f878628325a190fe6352` |
+| BERT firmware (`sw/main.bin`) | 42,650,212 | `bd110ff64c0534e953a75503e1e760261f9aaaac97ae117e1b86ee9aecae675b` |
+
 ### Final Integration
 
 All members jointly verify FullyConnected and BatchMatMul acceleration, golden
