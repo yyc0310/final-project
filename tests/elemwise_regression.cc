@@ -367,9 +367,13 @@ int main() {
 
     assert(!bert_accel::elemwise::TrySquaredDifferenceInt8(
         false, sq_p, shape, a.data(), shape, b.data(), shape, dummy.data()));
-    assert(!bert_accel::elemwise::TryAddInt8Contiguous(
-        n, sub_p, a.data(), b.data(), dummy.data()));
-    assert(bert_accel::elemwise::Counters().fallback == fb_before + 4);
+    std::vector<int8_t> got_add(n), exp_add(n);
+    tflite::reference_integer_ops::Add(sub_p, shape, a.data(), shape, b.data(),
+                                      shape, got_add.data());
+    tflite::baseline_integer_ops::Add(sub_p, shape, a.data(), shape, b.data(),
+                                     shape, exp_add.data());
+    assert(got_add == exp_add);
+    assert(bert_accel::elemwise::Counters().fallback == fb_before + 3 + BERT_USE_NPU_ADD);
   }
   g_mock_legacy_ret = -1;
   bert_accel::elemwise::ResetHardwareProbe();

@@ -653,8 +653,14 @@ int main(int argc, char** argv) {
       const auto runs_before = observed_v2_runs;
       if (interpreter.Invoke() != kTfLiteOk) return 4;
       const auto ew = bert_accel::elemwise::Counters();
-      assert(ew.mul_ok == 60 && ew.sub_ok == 18 && ew.sqdiff_ok == 17 &&
-             ew.fallback == 0);
+      assert(ew.mul_ok == 60 && ew.sub_ok == 18 && ew.sqdiff_ok == 17);
+#if BERT_USE_NPU_ADD
+      assert(ew.add_ok == 67 && ew.fallback == 0);
+#else
+      assert(ew.add_ok == 0 && ew.fallback == 0);
+#endif
+      std::printf("Elementwise routes: ADD=%u MUL=%u SUB=%u SQDIFF=%u fallback=%u\n",
+                  ew.add_ok, ew.mul_ok, ew.sub_ok, ew.sqdiff_ok, ew.fallback);
       const auto* output = interpreter.output(0);
       if (output->type != kTfLiteFloat32 || output->bytes != 2 * sizeof(float)) return 5;
       for (int i = 0; i < 2; ++i) {
