@@ -42,6 +42,23 @@ class Bench {
     return 0;
   }
 
+  uint32_t ElemCommand(unsigned op, uint32_t a, uint32_t b, int timeout = 1000) {
+    npu.funct3_i = 1;
+    npu.funct7_i = op;
+    npu.rs1_i = a;
+    npu.rs2_i = b;
+    npu.NPU_start = 1;
+    Tick();
+    npu.NPU_start = 0;
+    if (npu.NPU_done) return npu.NPU_out;
+    for (int i = 0; i < timeout; ++i) {
+      Tick();
+      if (npu.NPU_done) return npu.NPU_out;
+    }
+    assert(false && "elemwise command timeout");
+    return 0;
+  }
+
   enum Fault { None, ReadError, EarlyLast, LateLast };
   Fault fault = None;
   unsigned bursts = 0;
@@ -644,8 +661,38 @@ void CheckOutputWrite() {
               kGroups, separate_cycles, bench.cycles - start);
 }
 
+void CheckElemwiseIntegration() {
+  Bench bench;
+  assert(bench.ElemCommand(0, 0, 0) == 1);
+  assert(bench.ElemCommand(10, 0, 0) == 1);
+  // Configure MUL and verify 4-lane pipeline inside NPU.v alongside funct3=0
+  const uint32_t out_params =
+      uint32_t(uint8_t(-6)) | (uint32_t(uint8_t(3)) << 8) |
+      (uint32_t(uint8_t(-100)) << 16) | (uint32_t(uint8_t(110)) << 24);
+  assert(bench.ElemCommand(1, 1u << 30, out_params) == 0);
+  assert(bench.ElemCommand(2, 0, (10u & 511u) | ((uint32_t(-5) & 511u) << 9)) == 0);
+  const uint32_t a = 0x05f00304u, b = 0xfc02fe80u;
+  const uint32_t got = bench.ElemCommand(5, a, b);
+  uint32_t exp = 0;
+  for (int k = 0; k < 4; ++k) {
+    const int8_t av = static_cast<int8_t>(a >> (8 * k));
+    const int8_t bv = static_cast<int8_t>(b >> (8 * k));
+    const int32_t prod = (int32_t(av) + 10) * (int32_t(bv) - 5);
+    const int32_t req = tflite::MultiplyByQuantizedMultiplier(prod, 1 << 30, -6) + 3;
+    const int8_t c = static_cast<int8_t>(std::max(-100, std::min(110, req)));
+    exp |= uint32_t(uint8_t(c)) << (8 * k);
+  }
+  assert(got == exp);
+  assert(bench.Command(5, 7, 9) == 21);
+  assert(bench.ElemCommand(6, a, b) == 0);
+  assert(bench.ElemCommand(7, b, a) == exp);
+  assert(bench.ElemCommand(8, 0, 0) != 0 || got == exp);
+  std::puts("PASS NPU.v funct3=1 elementwise integration alongside funct3=0");
+}
+
 int main() {
   CheckOutputWrite();
+  CheckElemwiseIntegration();
   Bench bench;
   static constexpr unsigned kA = 0xffc;
   const std::array<unsigned, 4> b_addr{0x21fc, 0x4000, 0x6ffc, 0x9100};

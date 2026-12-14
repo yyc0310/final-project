@@ -7,9 +7,9 @@ module NPU (
     // CPU Interface //
     input      [31:0] rs1_i,
     input      [31:0] rs2_i,
-    output reg [31:0] NPU_out,
+    output     [31:0] NPU_out,
     input             NPU_start,
-    output reg        NPU_done,
+    output            NPU_done,
 
     input [ 3:0] funct3_i,
     input [31:0] funct7_i,
@@ -70,14 +70,18 @@ module NPU (
     // 26 flush one staged row (rs1=DDR address, rs2={row,byte count}).
     // 2D core: 32 CFG_DIM, 33 CFG_OFFSET, 27-29 address and stride,
     // 30 RUN_GEMM, 31 QUERY_STAT. Commands 20 and 21 are shared.
+    // CUSTOM-0 funct3=1: 4-lane INT8 elementwise SIMD engine (funct7 = 1..9).
     // CFG_DIM flags [0:5]: bias, writeback, skip CBO B, reuse A,
     // initialize accumulation, final accumulation.
-    localparam [3:0] IDLE = 0, REPLY = 1, BURST = 2, ADDRESS = 3,
+    localparam [4:0] IDLE = 0, REPLY = 1, BURST = 2, ADDRESS = 3,
                      READ = 4, DRAIN = 5, MAC = 6,
                      WRITE_START = 7, WRITE_STREAM = 8, STAGE = 9,
                      ROW_START = 10, ROW_FETCH = 11, ROW_STREAM = 12,
-                     ROW_RESPONSE = 13, V2_RUN = 14, V2_READ_C20 = 15;
-    reg [3:0] state;
+                     ROW_RESPONSE = 13, V2_RUN = 14, V2_READ_C20 = 15,
+                     ELEM_WAIT = 16;
+    reg [4:0] state;
+    reg [31:0] v12_out;
+    reg        v12_done;
     reg [10:0] words;
     reg [1:0] tail;
     reg signed [8:0] a_offset, b_offset;
@@ -120,8 +124,26 @@ module NPU (
     reg [1:0]  core_mode;
 
     wire v2_active = (state == V2_RUN);
-    wire dbg_rd_en = (state == IDLE) && NPU_start && (funct3_i == 4'd0) &&
+    wire npu_ready = (state == IDLE) || (state == ELEM_WAIT && elem_done);
+    wire dbg_rd_en = npu_ready && NPU_start && (funct3_i == 4'd0) &&
                      (funct7_i == 32'd20) && last_mode_v2;
+    wire elem_start = npu_ready && NPU_start && (funct3_i == 4'd1);
+    wire        elem_done;
+    wire [31:0] elem_out;
+
+    assign NPU_done = v12_done | elem_done;
+    assign NPU_out  = elem_done ? elem_out : v12_out;
+
+    npu_elemwise u_elemwise (
+        .clk        (clk),
+        .rst_n      (rst_n),
+        .cmd_start  (elem_start),
+        .cmd_funct7 (funct7_i),
+        .cmd_rs1    (rs1_i),
+        .cmd_rs2    (rs2_i),
+        .cmd_done   (elem_done),
+        .cmd_out    (elem_out)
+    );
 
     wire core_done, core_error, core_busy;
     wire [31:0] core_dbg_rd_data;
@@ -330,9 +352,9 @@ module NPU (
     always @(posedge clk or negedge rst_n) begin
         if (!rst_n) begin
             state <= IDLE;
-            NPU_done <= 0;
+            v12_done <= 0;
             core_start <= 0;
-            NPU_out <= 0;
+            v12_out <= 0;
             v1_araddr <= 0;
             cfg_M <= 0;
             cfg_N <= 0;
@@ -383,7 +405,7 @@ module NPU (
             for (bias_bank = 0; bias_bank < 4; bias_bank = bias_bank + 1)
                 output_bias[bias_bank] <= 0;
         end else begin
-            NPU_done <= 0;
+            v12_done <= 0;
             core_start <= 0;
             read_valid <= issuing;
             product_valid <= read_valid;
@@ -394,163 +416,173 @@ module NPU (
                            ? (4'b0001 << tail) - 4'b0001 : 4'b1111;
             end
             case (state)
-                IDLE: if (NPU_start) begin
-                    NPU_out <= 0;
-                    state <= REPLY;
-                    if (funct3_i == 4'd0) begin
-                        case (funct7_i)
-                            5: NPU_out <= rs1_i + rs2_i + 32'd5;
-                            16: begin
-                                result_valid <= 0;
-                                if (rs1_i == 0 || rs1_i > 4096) begin
-                                    words <= 0;
-                                    NPU_out <= 1;
-                                end else begin
-                                    words <= rs1_i[12:2] +
-                                             {10'd0, |rs1_i[1:0]};
-                                    tail <= rs1_i[1:0];
-                                    a_offset <= rs2_i[8:0];
-                                    b_offset <= rs2_i[17:9];
-                                end
-                            end
-                            17, 18: begin
-                                if (words == 0 || rs1_i[1:0] != 0 ||
-                                    (funct7_i == 18 && rs2_i > 3))
-                                    NPU_out <= 1;
-                                else begin
-                                    v1_araddr <= rs1_i;
-                                    load_bank <= rs2_i[1:0];
-                                    load_b <= funct7_i == 18;
-                                    load_index <= 0;
-                                    read_error <= 0;
-                                    result_valid <= 0;
-                                    state <= BURST;
-                                end
-                            end
-                            19, 24, 25: begin
-                                if (!valid_dot_request || (stage_dot && rs1_i[31:11] != 0))
-                                    NPU_out <= 1;
-                                else begin
-                                    last_bank <= requested_bank;
-                                    last_mode_v2 <= 0;
-                                    issue_index <= 0;
-                                    result_valid <= 0;
-                                    dot_writeback <= fused_dot;
-                                    dot_stage <= stage_dot;
-                                    if (stage_dot) begin
-                                        staged_row <= rs1_i[10:4];
-                                        staged_group <= rs1_i[3:0];
-                                        stage_index <= 0;
-                                        stage_prefix <= 0;
+                IDLE, ELEM_WAIT: begin
+                    if (state == ELEM_WAIT && !elem_done) begin
+                        // Hold until u_elemwise asserts elem_done
+                    end else if (NPU_start) begin
+                        if (funct3_i == 4'd1) begin
+                            state <= ELEM_WAIT;
+                        end else begin
+                            v12_out <= 0;
+                            state <= REPLY;
+                            if (funct3_i == 4'd0) begin
+                                case (funct7_i)
+                                    5: v12_out <= rs1_i + rs2_i + 32'd5;
+                                    16: begin
+                                        result_valid <= 0;
+                                        if (rs1_i == 0 || rs1_i > 4096) begin
+                                            words <= 0;
+                                            v12_out <= 1;
+                                        end else begin
+                                            words <= rs1_i[12:2] +
+                                                     {10'd0, |rs1_i[1:0]};
+                                            tail <= rs1_i[1:0];
+                                            a_offset <= rs2_i[8:0];
+                                            b_offset <= rs2_i[17:9];
+                                        end
                                     end
-                                    if (fused_dot) begin
-                                        write_addr <= rs1_i;
-                                        write_count <= rs2_i[2:0];
-                                        write_index <= 0;
+                                    17, 18: begin
+                                        if (words == 0 || rs1_i[1:0] != 0 ||
+                                            (funct7_i == 18 && rs2_i > 3))
+                                            v12_out <= 1;
+                                        else begin
+                                            v1_araddr <= rs1_i;
+                                            load_bank <= rs2_i[1:0];
+                                            load_b <= funct7_i == 18;
+                                            load_index <= 0;
+                                            read_error <= 0;
+                                            result_valid <= 0;
+                                            state <= BURST;
+                                        end
                                     end
-                                    state <= MAC;
-                                end
-                            end
-                            20: begin
-                                if (last_mode_v2)
-                                    state <= V2_READ_C20;
-                                else
-                                    NPU_out <= sums[rs1_i[1:0]];
-                            end
-                            21: begin
-                                if (rs1_i[31] || $signed(rs2_i[7:0]) < -8'sd31 ||
-                                    $signed(rs2_i[7:0]) > 8'sd30 ||
-                                    $signed(rs2_i[23:16]) > $signed(rs2_i[31:24])) begin
-                                    quant_valid <= 0;
-                                    NPU_out <= 1;
-                                end else begin
-                                    output_multiplier <= rs1_i;
-                                    output_params <= rs2_i;
-                                    quant_valid <= 1;
-                                end
-                            end
-                            22: begin
-                                if (rs1_i > 3) NPU_out <= 1;
-                                else output_bias[rs1_i[1:0]] <= rs2_i;
-                            end
-                            23: begin
-                                if (!quant_valid || !result_valid || rs2_i == 0 ||
-                                    rs2_i > {30'd0, last_bank} + 32'd1)
-                                    NPU_out <= 1;
-                                else begin
-                                    write_addr <= rs1_i;
-                                    write_count <= rs2_i[2:0];
-                                    write_index <= 0;
-                                    state <= WRITE_START;
-                                end
-                            end
-                            26: begin
-                                if (rs2_i[31:14] != 0 || rs2_i[6:0] == 0 ||
-                                    rs2_i[6:0] > 64)
-                                    NPU_out <= 1;
-                                else begin
-                                    write_addr <= rs1_i;
-                                    staged_row <= rs2_i[13:7];
-                                    row_bytes <= rs2_i[6:0];
-                                    row_index <= 0;
-                                    state <= ROW_START;
-                                end
-                            end
-                            32: begin
-                                if (rs1_i[15:0] == 16'd0 || rs1_i[31:16] == 16'd0 ||
-                                    rs2_i[15:0] == 16'd0 || rs2_i[15:0] > 16'd8192 ||
-                                    (rs2_i[16] && rs1_i[31:16] > 16'd2048)) begin
-                                    dim_valid <= 0;
-                                    NPU_out <= 1;
-                                end else begin
-                                    cfg_M <= rs1_i[15:0];
-                                    cfg_N <= rs1_i[31:16];
-                                    cfg_K <= rs2_i[15:0];
-                                    cfg_flags <= rs2_i[31:16];
-                                    dim_valid <= 1;
-                                end
-                            end
-                            33: begin
-                                cfg_a_off <= rs1_i[8:0];
-                                cfg_b_off <= rs1_i[17:9];
-                            end
-                            27: begin
-                                cfg_addr_A <= rs1_i;
-                                cfg_addr_B <= rs2_i;
-                            end
-                            28: begin
-                                cfg_addr_C <= rs1_i;
-                                cfg_addr_bias <= rs2_i;
-                            end
-                            29: begin
-                                cfg_stride_A <= rs1_i;
-                                cfg_stride_C <= rs2_i;
-                            end
-                            30: begin
-                                if (!dim_valid || rs1_i > 32'd2 ||
-                                    (rs1_i != 32'd1 && cfg_flags[1] && cfg_flags[5] &&
-                                     !quant_valid)) begin
-                                    NPU_out <= 1;
-                                end else begin
-                                    core_start <= 1;
-                                    core_mode <= rs1_i[1:0];
-                                    last_mode_v2 <= 1;
-                                    state <= V2_RUN;
-                                end
-                            end
-                            31: begin
-                                case (rs1_i)
-                                    32'd0: NPU_out <= stat_dma_cycles;
-                                    32'd1: NPU_out <= stat_mac_cycles;
-                                    32'd2: NPU_out <= stat_wb_cycles;
-                                    32'd3: NPU_out <= stat_overlap_cycles;
-                                    32'd4: NPU_out <= stat_total_cycles;
-                                    default: NPU_out <= 32'd0;
+                                    19, 24, 25: begin
+                                        if (!valid_dot_request || (stage_dot && rs1_i[31:11] != 0))
+                                            v12_out <= 1;
+                                        else begin
+                                            last_bank <= requested_bank;
+                                            last_mode_v2 <= 0;
+                                            issue_index <= 0;
+                                            result_valid <= 0;
+                                            dot_writeback <= fused_dot;
+                                            dot_stage <= stage_dot;
+                                            if (stage_dot) begin
+                                                staged_row <= rs1_i[10:4];
+                                                staged_group <= rs1_i[3:0];
+                                                stage_index <= 0;
+                                                stage_prefix <= 0;
+                                            end
+                                            if (fused_dot) begin
+                                                write_addr <= rs1_i;
+                                                write_count <= rs2_i[2:0];
+                                                write_index <= 0;
+                                            end
+                                            state <= MAC;
+                                        end
+                                    end
+                                    20: begin
+                                        if (last_mode_v2)
+                                            state <= V2_READ_C20;
+                                        else
+                                            v12_out <= sums[rs1_i[1:0]];
+                                    end
+                                    21: begin
+                                        if (rs1_i[31] || $signed(rs2_i[7:0]) < -8'sd31 ||
+                                            $signed(rs2_i[7:0]) > 8'sd30 ||
+                                            $signed(rs2_i[23:16]) > $signed(rs2_i[31:24])) begin
+                                            quant_valid <= 0;
+                                            v12_out <= 1;
+                                        end else begin
+                                            output_multiplier <= rs1_i;
+                                            output_params <= rs2_i;
+                                            quant_valid <= 1;
+                                        end
+                                    end
+                                    22: begin
+                                        if (rs1_i > 3) v12_out <= 1;
+                                        else output_bias[rs1_i[1:0]] <= rs2_i;
+                                    end
+                                    23: begin
+                                        if (!quant_valid || !result_valid || rs2_i == 0 ||
+                                            rs2_i > {30'd0, last_bank} + 32'd1)
+                                            v12_out <= 1;
+                                        else begin
+                                            write_addr <= rs1_i;
+                                            write_count <= rs2_i[2:0];
+                                            write_index <= 0;
+                                            state <= WRITE_START;
+                                        end
+                                    end
+                                    26: begin
+                                        if (rs2_i[31:14] != 0 || rs2_i[6:0] == 0 ||
+                                            rs2_i[6:0] > 64)
+                                            v12_out <= 1;
+                                        else begin
+                                            write_addr <= rs1_i;
+                                            staged_row <= rs2_i[13:7];
+                                            row_bytes <= rs2_i[6:0];
+                                            row_index <= 0;
+                                            state <= ROW_START;
+                                        end
+                                    end
+                                    32: begin
+                                        if (rs1_i[15:0] == 16'd0 || rs1_i[31:16] == 16'd0 ||
+                                            rs2_i[15:0] == 16'd0 || rs2_i[15:0] > 16'd8192 ||
+                                            (rs2_i[16] && rs1_i[31:16] > 16'd2048)) begin
+                                            dim_valid <= 0;
+                                            v12_out <= 1;
+                                        end else begin
+                                            cfg_M <= rs1_i[15:0];
+                                            cfg_N <= rs1_i[31:16];
+                                            cfg_K <= rs2_i[15:0];
+                                            cfg_flags <= rs2_i[31:16];
+                                            dim_valid <= 1;
+                                        end
+                                    end
+                                    33: begin
+                                        cfg_a_off <= rs1_i[8:0];
+                                        cfg_b_off <= rs1_i[17:9];
+                                    end
+                                    27: begin
+                                        cfg_addr_A <= rs1_i;
+                                        cfg_addr_B <= rs2_i;
+                                    end
+                                    28: begin
+                                        cfg_addr_C <= rs1_i;
+                                        cfg_addr_bias <= rs2_i;
+                                    end
+                                    29: begin
+                                        cfg_stride_A <= rs1_i;
+                                        cfg_stride_C <= rs2_i;
+                                    end
+                                    30: begin
+                                        if (!dim_valid || rs1_i > 32'd2 ||
+                                            (rs1_i != 32'd1 && cfg_flags[1] && cfg_flags[5] &&
+                                             !quant_valid)) begin
+                                            v12_out <= 1;
+                                        end else begin
+                                            core_start <= 1;
+                                            core_mode <= rs1_i[1:0];
+                                            last_mode_v2 <= 1;
+                                            state <= V2_RUN;
+                                        end
+                                    end
+                                    31: begin
+                                        case (rs1_i)
+                                            32'd0: v12_out <= stat_dma_cycles;
+                                            32'd1: v12_out <= stat_mac_cycles;
+                                            32'd2: v12_out <= stat_wb_cycles;
+                                            32'd3: v12_out <= stat_overlap_cycles;
+                                            32'd4: v12_out <= stat_total_cycles;
+                                            default: v12_out <= 32'd0;
+                                        endcase
+                                    end
+                                    default: v12_out <= 1;
                                 endcase
-                            end
-                            default: NPU_out <= 1;
-                        endcase
-                    end else NPU_out <= 1;
+                            end else v12_out <= 1;
+                        end
+                    end else if (state == ELEM_WAIT) begin
+                        state <= IDLE;
+                    end
                 end
                 BURST: begin
                     burst_left <= burst_words;
@@ -565,13 +597,13 @@ module NPU (
                     if (M_AXI_RLAST) begin
                         if (burst_left != 1 || read_error ||
                             M_AXI_RRESP != 0 || M_AXI_RID != 0) begin
-                            NPU_out <= 1;
+                            v12_out <= 1;
                             state <= REPLY;
                         end else if (load_index + 11'd1 == words)
                             state <= REPLY;
                         else state <= BURST;
                     end else if (burst_left == 1) begin
-                        NPU_out <= 1;
+                        v12_out <= 1;
                         state <= DRAIN;
                     end
                 end
@@ -586,7 +618,7 @@ module NPU (
                     if (post_in_ready && write_index < write_count)
                         write_index <= write_index + 3'd1;
                     if (write_done) begin
-                        NPU_out <= {31'd0, write_error};
+                        v12_out <= {31'd0, write_error};
                         state <= REPLY;
                     end
                 end
@@ -602,13 +634,13 @@ module NPU (
                 ROW_START: if (write_start_ready) state <= ROW_FETCH;
                 ROW_FETCH: begin
                     if (write_done) begin
-                        NPU_out <= {31'd0, write_error};
+                        v12_out <= {31'd0, write_error};
                         state <= REPLY;
                     end else state <= ROW_STREAM;
                 end
                 ROW_STREAM: begin
                     if (write_done) begin
-                        NPU_out <= {31'd0, write_error};
+                        v12_out <= {31'd0, write_error};
                         state <= REPLY;
                     end else if (writer_ready) begin
                         row_index <= row_index + 7'd1;
@@ -617,19 +649,19 @@ module NPU (
                     end
                 end
                 ROW_RESPONSE: if (write_done) begin
-                    NPU_out <= {31'd0, write_error};
+                    v12_out <= {31'd0, write_error};
                     state <= REPLY;
                 end
                 V2_RUN: if (core_done) begin
-                    NPU_out <= {31'd0, core_error};
+                    v12_out <= {31'd0, core_error};
                     state <= REPLY;
                 end
                 V2_READ_C20: begin
-                    NPU_out <= core_dbg_rd_data;
+                    v12_out <= core_dbg_rd_data;
                     state <= REPLY;
                 end
                 REPLY: begin
-                    NPU_done <= 1;
+                    v12_done <= 1;
                     state <= IDLE;
                 end
                 default: state <= IDLE;
