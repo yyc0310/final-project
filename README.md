@@ -19,6 +19,12 @@ make prog
 make run
 ```
 
+When upgrading from an earlier bitstream without the `funct3 = 1` elementwise
+SIMD engine (or after pulling RTL changes), always re-run `make prog` before
+`make run` so the FPGA carries the matching hardware. For safety, the
+elementwise driver also probes `funct3 = 1` once at startup and automatically
+falls back to the CPU reference kernels if an older bitstream is loaded.
+
 At the UART menu, enter `t` to run all five public cases or `b` to verify and
 time public case 0. Enter `c` to run case 0 with per-operator cycle and call
 counts. Use `b` for latency comparisons without profiling overhead.
@@ -34,6 +40,14 @@ the same bitstream:
 make -C Platform/sw -j4 all \
   BUILD_DIR="$PWD/Platform/build/sw-reference" BERT_USE_NPU=0
 python3 Platform/sw/upload.py Platform/build/sw-reference/main.bin
+```
+
+To build with the `funct3 = 1` elementwise SIMD driver disabled while keeping
+CFU v2 GEMM acceleration active:
+
+```sh
+make -C Platform/sw -j4 all \
+  BUILD_DIR="$PWD/Platform/build/sw-no-elemwise" BERT_USE_NPU_ELEMWISE=0
 ```
 
 Use a fresh bootloader session before each upload. Compare the same fixtures
@@ -759,6 +773,44 @@ Verilator `test-dcache`/`test-cpu` results, and full build provenance.
 | Bitstream (`Platform/build/out.bit`) | 3,825,888 | `4e279405683806fbb22db10706fbe17912b5649e4ac4f9843bda4a1d478ab4a7` |
 | G2/G3 firmware (`board-80mhz/main.bin`) | 116,316 | `ae4a2172e0de90586306fd55521163b820fe702b42b7f878628325a190fe6352` |
 | BERT firmware (`sw/main.bin`) | 42,650,212 | `bd110ff64c0534e953a75503e1e760261f9aaaac97ae117e1b86ee9aecae675b` |
+
+### 4-lane INT8 elementwise SIMD accelerator board validation
+
+Commit `975ec35` (branch `feat/npu-elemwise-simd`, based on `3a490d1`) attaches
+a register-to-register 4-lane pipelined INT8 elementwise SIMD engine
+(`npu_elemwise.v` on `CUSTOM-0 funct3 = 1, funct7 = 1..9`) covering 100% of
+BERT-Medium's `MUL`, `SUB`, and `SQUARED_DIFFERENCE` operations (`0` fallback)
+with additional CPU timing fixes (`ras_clear_fast` in `Backend_top.v`,
+single-adder subtraction in `ALU.v`) and zero edits to M3's `add.h`/`reduce.h`/
+`transpose.h`/`softmax.h` overlays or protected build/AXI files. See the
+[Member 1 handoff](docs/MEMBER1_HANDOFF.md) for architecture details,
+16/16 Verilator/host regressions, and build provenance.
+
+- **Vivado 2024.1 post-route @ 80.000 MHz**: `WNS = +0.083 ns` (`u_elemwise`
+  worst path `+0.527 ns`), `WHS = +0.017 ns`, `WPWS = +0.206 ns` (0 failing
+  endpoints, 0 errors, 0 critical warnings); Top SoC `39,179` LUTs (`61.80%`),
+  `35,632` FFs (`28.10%`), `86` BRAM tiles (`63.70%`), `156` DSP48E1s
+  (`u_elemwise`: `2,610` LUTs, `800` FFs, `8` RAMB18, `20` DSP48E1s, `0` LUTRAM).
+- **Case 0 elementwise reduction (`c`)**: Combined `MUL` (60: `556.75M` →
+  `23.69M`, `23.50×`), `SUB` (18: `293.92M` → `3.85M`, `76.29×`), and
+  `SQUARED_DIFFERENCE` (17: `289.72M` → `4.51M`, `64.24×`) dropped from
+  `1,140.39M` to **`32.06M` cycles (`35.57×`, `-97.19%`)**.
+- **BERT-Medium 5-case validation (`t`)**: Passed 5/5 golden checks with
+  890/890 CFU v2 GEMM jobs (`FC=50`, `BMM=128` per case) and zero fallbacks.
+
+| Public case | 80 MHz pre-elemwise (`3a490d1`) | 80 MHz + Elementwise SIMD (`975ec35`) | Time at 80 MHz |
+| --- | ---: | ---: | ---: |
+| 0 | 1,656,233,084 | 555,246,672 | 6,940 ms |
+| 1 | 1,656,866,392 | 555,187,421 | 6,939 ms |
+| 2 | 1,655,316,193 | 555,265,261 | 6,940 ms |
+| 3 | 1,654,304,803 | 555,267,997 | 6,940 ms |
+| 4 | 1,652,341,965 | 556,008,890 | 6,950 ms |
+| **Total** | **8,275,062,437 (`103.438 s`)** | **2,776,976,241 (`34.712 s`)** | **-66.44% time (`2.98×` speedup)** |
+
+| Board-test artifact (`975ec35`) | Size (bytes) | SHA-256 |
+| --- | ---: | --- |
+| Bitstream (`Platform/build/out.bit`) | 3,825,888 | `9e6aca1c86461d02b7aebf05c0635036460b40d474e74d957d919ac0b566fce2` |
+| BERT firmware (`sw/main.bin`) | 42,667,940 | `5a31677c58a080b4a8000e99413fb7a03593ae93fda7b13bc51a039de0eeef52` |
 
 ### Final Integration
 

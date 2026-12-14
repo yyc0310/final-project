@@ -8,6 +8,7 @@
 #include <iterator>
 #include <vector>
 
+#include "bert_elemwise.h"
 #include "bert_matmul.h"
 #include "model_io.h"
 #include "public_testbench.h"
@@ -67,6 +68,121 @@ int SignedOffset(uint32_t value) {
 // Model the command interface. The separate Verilator test covers RTL and AXI.
 uint32_t software_cfu_raw(uint32_t funct3, uint32_t command, CfuWord x,
                           CfuWord y) {
+  if (funct3 == 1) {
+    static int32_t ew_out_mult = 0;
+    static int ew_out_shift = 0, ew_out_off = 0, ew_act_min = -128, ew_act_max = 127;
+    static uint32_t ew_mode = 0, ew_lshift = 0;
+    static int ew_in1_off = 0, ew_in2_off = 0;
+    static int32_t ew_lut1[256]{};
+    static int32_t ew_lut2[256]{};
+    static bool ew_pipe_busy = false;
+    static uint32_t ew_pipe_res = 0;
+
+    const auto eval_word = [&](uint32_t a, uint32_t b) -> uint32_t {
+      uint32_t out = 0;
+      for (int lane = 0; lane < 4; ++lane) {
+        const uint8_t au = static_cast<uint8_t>(a >> (8 * lane));
+        const uint8_t bu = static_cast<uint8_t>(b >> (8 * lane));
+        const int8_t as = static_cast<int8_t>(au);
+        const int8_t bs = static_cast<int8_t>(bu);
+        int32_t val = 0;
+        if (ew_mode == 0) {
+          val = (int32_t(as) + ew_in1_off) * (int32_t(bs) + ew_in2_off);
+        } else if (ew_mode == 1) {
+          val = ew_lut1[au] + ew_lut2[bu];
+        } else if (ew_mode == 2) {
+          val = ew_lut1[au] - ew_lut2[bu];
+        } else {
+          const int32_t d = ew_lut1[au] - ew_lut2[bu];
+          val = d * d;
+        }
+        const int32_t req = tflite::MultiplyByQuantizedMultiplier(
+                                val, ew_out_mult, ew_out_shift) +
+                            ew_out_off;
+        const int8_t clamped = static_cast<int8_t>(
+            std::max(ew_act_min, std::min(ew_act_max, req)));
+        out |= static_cast<uint32_t>(static_cast<uint8_t>(clamped))
+               << (8 * lane);
+      }
+      return out;
+    };
+
+    switch (command) {
+      case 1: {
+        ew_pipe_busy = false;
+        const int32_t mult = static_cast<int32_t>(x);
+        const int shift = static_cast<int8_t>(y);
+        const int off = static_cast<int8_t>(y >> 8);
+        const int amin = static_cast<int8_t>(y >> 16);
+        const int amax = static_cast<int8_t>(y >> 24);
+        if (mult < 0 || shift < -31 || shift > 30 || amin > amax) return 1;
+        ew_out_mult = mult;
+        ew_out_shift = shift;
+        ew_out_off = off;
+        ew_act_min = amin;
+        ew_act_max = amax;
+        return 0;
+      }
+      case 2: {
+        ew_pipe_busy = false;
+        if ((x >> 7) != 0 || (y >> 18) != 0) return 1;
+        const uint32_t lshift = (x >> 2) & 31u;
+        const int off1 = SignedOffset(y);
+        const int off2 = SignedOffset(y >> 9);
+        if (lshift > 20 || off1 < -128 || off1 > 128 ||
+            off2 < -128 || off2 > 128) {
+          return 1;
+        }
+        ew_mode = x & 3u;
+        ew_lshift = lshift;
+        ew_in1_off = off1;
+        ew_in2_off = off2;
+        return 0;
+      }
+      case 3:
+      case 4: {
+        ew_pipe_busy = false;
+        const int32_t mult = static_cast<int32_t>(x);
+        const int shift = static_cast<int8_t>(y);
+        if (mult < 0 || (y >> 8) != 0 || shift < -31 || shift > 0) return 1;
+        const int off = (command == 4) ? ew_in2_off : ew_in1_off;
+        int32_t* target = (command == 4) ? ew_lut2 : ew_lut1;
+        for (int v = 0; v < 256; ++v) {
+          const int32_t shifted =
+              (int32_t(static_cast<int8_t>(v)) + off) * (1 << ew_lshift);
+          target[v] = tflite::MultiplyByQuantizedMultiplierSmallerThanOneExp(
+              shifted, mult, shift);
+        }
+        return 0;
+      }
+      case 5:
+        ew_pipe_busy = false;
+        return eval_word(static_cast<uint32_t>(x), static_cast<uint32_t>(y));
+      case 6:
+        ew_pipe_res =
+            eval_word(static_cast<uint32_t>(x), static_cast<uint32_t>(y));
+        ew_pipe_busy = true;
+        return 0;
+      case 7: {
+        if (!ew_pipe_busy) return 0;
+        const uint32_t ret = ew_pipe_res;
+        ew_pipe_res =
+            eval_word(static_cast<uint32_t>(x), static_cast<uint32_t>(y));
+        return ret;
+      }
+      case 8: {
+        if (!ew_pipe_busy) return 0;
+        ew_pipe_busy = false;
+        return ew_pipe_res;
+      }
+      case 9:
+        ew_pipe_busy = false;
+        if (x > 1 || y > 255) return 1;
+        return static_cast<uint32_t>((x == 0 ? ew_lut1 : ew_lut2)[y]);
+      default:
+        return 1;
+    }
+  }
   assert(funct3 == 0);
   static int8_t staged[128][64];
   const auto quantize = [](unsigned bank) {
@@ -476,6 +592,31 @@ int main(int argc, char** argv) {
     std::puts("PASS CFU v2 (32, 33, 27..31, shared 20/21) software_cfu_raw model self-tests");
   }
 
+  // Verify Phase 4C funct3=1 elementwise host model self-tests.
+  {
+    assert(software_cfu_raw(1, 0, 0, 0) == 1);
+    assert(software_cfu_raw(1, 10, 0, 0) == 1);
+    assert(software_cfu_raw(1, 1, 0x80000000u, 0) == 1);
+    assert(software_cfu_raw(1, 1, 1u << 30,
+                            (uint32_t(uint8_t(10)) << 16) |
+                            (uint32_t(uint8_t(-10)) << 24)) == 1);  // min > max rejected
+    assert(software_cfu_raw(1, 1, 1u << 30, 0xe0u) == 1);  // shift=-32 rejected
+    assert(software_cfu_raw(1, 2, (21u << 2), 0) == 1);    // left_shift=21 rejected
+    assert(software_cfu_raw(1, 3, 1u << 30, 1u) == 1);     // lut shift=+1 rejected
+    assert(software_cfu_raw(1, 1, 1u << 30,
+                            uint32_t(uint8_t(-6)) | (uint32_t(uint8_t(3)) << 8) |
+                            (uint32_t(uint8_t(-100)) << 16) |
+                            (uint32_t(uint8_t(110)) << 24)) == 0);
+    assert(software_cfu_raw(1, 2, 0u, (10u & 511u) | ((uint32_t(-5) & 511u) << 9)) == 0);
+    const uint32_t w0 = 0x0102fe80u;
+    const uint32_t w1 = 0x05f00304u;
+    const uint32_t sync0 = software_cfu_raw(1, 5, w0, w1);
+    assert(software_cfu_raw(1, 6, w0, w1) == 0);
+    assert(software_cfu_raw(1, 7, w1, w0) == sync0);
+    assert(software_cfu_raw(1, 8, 0, 0) == software_cfu_raw(1, 5, w1, w0));
+    std::puts("PASS Phase 4C (funct3=1, funct7=1..9) elementwise host model self-tests");
+  }
+
   bert_cfu_v2_driver_test::Run(fail_writeback_after);
 
   std::ifstream input(argv[1], std::ios::binary);
@@ -508,8 +649,12 @@ int main(int argc, char** argv) {
       const uint64_t staged_before = staged_groups;
       bert_accel::WritebackCounters() = {};
       bert_accel::gemm_v2::Counters() = {};
+      bert_accel::elemwise::Counters() = {};
       const auto runs_before = observed_v2_runs;
       if (interpreter.Invoke() != kTfLiteOk) return 4;
+      const auto ew = bert_accel::elemwise::Counters();
+      assert(ew.mul_ok == 60 && ew.sub_ok == 18 && ew.sqdiff_ok == 17 &&
+             ew.fallback == 0);
       const auto* output = interpreter.output(0);
       if (output->type != kTfLiteFloat32 || output->bytes != 2 * sizeof(float)) return 5;
       for (int i = 0; i < 2; ++i) {

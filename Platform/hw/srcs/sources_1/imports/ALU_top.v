@@ -73,8 +73,6 @@ always @(*) begin
             out = {31'b0, a < b};
         end
         `ALU_LESS_THAN_SIGNED: begin
-            Oper = 3'b100; // ADD
-            invB=1; // -B
             out = {31'b0, $signed(a) < $signed(b)}; // Set result to 1 if less than
         end
         `ALU_NONE: begin

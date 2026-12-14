@@ -166,6 +166,7 @@ wire EX_has_result = EX_done && EX_pc_valid_out && EX_is_impl_out;
 // works from, and the enables/clears it hands back.
 wire pc_en, ID_en, ID_clear, EX_en, EX_clear, MEM_en, MEM_clear, WB_en, WB_clear;
 wire ras_clear;
+wire ras_clear_fast;
 
 // Register frontend-facing redirect/invalidate signals by 1 cycle to break the
 // EX -> Frontend_top combinational path; mask inst_rdy_i while flushing.
@@ -266,7 +267,7 @@ Decode m_ID(
 // execution result, since EX_jalr_mispredicted's fallback still applies).
 RAS m_RAS(
     .clk        (clk), .rst_n      (rst_n),
-    .en         (EX_en), .clear      (ras_clear),
+    .en         (EX_en), .clear      (ras_clear_fast),
     .id_valid   (ID_pc_valid_out), .id_inst    (ID_inst_out),
     .id_rd      (decode_rd), .id_rs1     (decode_rs1),
     .id_pc_p4   (ID_pc_p4_out),
@@ -660,6 +661,14 @@ MEM m_MEM (
 // and immediately fire its own EX_start_o-derived mem_req, corrupting the
 // request MEM.v just latched.
 assign mem_pending_now_or_soon = mem_busy | mem_req;
+
+// Pessimistic (dcache-tag-free) buffer-busy term for RAS clear: drops
+// ~mem_writeback_valid so t_arr -> dcache_data_vld_o never reaches
+// m_RAS -> ras_predict_valid -> fe_redirect_valid_r / ID_clear.
+// Strictly >= buffer_pending_now_or_soon, preserving the no-double-fire invariant.
+wire ras_buffer_pessimistic = buffer_valid | (mem_busy & EX_has_result & ~EX_is_mem_op);
+assign ras_clear_fast = redirect_flush |
+    (mem_pending_now_or_soon & (ras_buffer_pessimistic | ID_is_mem_op | ID_reads_pending_load));
 
 // ---- WB input mux ----
 // is_impl/pc_valid/pc_p4/rd no longer need a branch at all: EX_MEM_Reg is now
