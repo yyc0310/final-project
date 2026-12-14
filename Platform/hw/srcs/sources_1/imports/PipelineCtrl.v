@@ -129,22 +129,18 @@ assign EX_en    = ~EX_own_stall;
 // (see mem_confirmed_hit_i above). Otherwise (buffer empty, candidate is
 // non-mem and independent, or candidate is mem and the in-flight one is a
 // confirmed hit) admission proceeds even with mem_busy_i high.
-wire admit_stall = EX_own_stall |
-    (mem_busy_i & (buffer_valid_i | (ID_is_mem_op_i & ~mem_confirmed_hit_i) | ID_load_use_hazard_i));
+// Synchronous BRAM-tag D-Cache does not use confirmed-hit bypass; once
+// mem_writeback_valid_i fires, the retiring access leaves EX_MEM_Reg on this
+// edge so a waiting candidate can safely advance.
+wire mem_hold      = mem_busy_reg_i & ~mem_writeback_valid_i;
+wire mem_req_live  = mem_busy_i & ~mem_busy_reg_i;
+wire mem_admit_busy = mem_hold | mem_req_live;
 
-// EX_clear normally only squashes a wrong-path instruction after a redirect.
-// It also has to fire here whenever admission is blocked (above): with
-// EX_en=1 (the current occupant is leaving) but ID frozen (nothing new is
-// allowed in), Exec.v's own registers would otherwise still capture whatever
-// ID_pc_valid_out/ID_inst_out currently show -- ID_en=0 only stops ID's OWN
-// register from advancing, it does not blank ID's output port. Without this,
-// the not-yet-admitted instruction slips into EX anyway and immediately
-// fires its own EX_start_o-derived pulses, corrupting whatever MEM.v is
-// still working on. Deliberately mirrors admit_stall's condition, not plain
-// mem_busy_i: EX must NOT bubble merely because mem is busy any more, since
-// an admitted independent instruction has to be free to keep computing.
+wire admit_stall = EX_own_stall |
+    (mem_admit_busy & (buffer_valid_i | ID_is_mem_op_i | ID_load_use_hazard_i));
+
 assign EX_clear = redirect_flush |
-    (mem_busy_i & (buffer_valid_i | (ID_is_mem_op_i & ~mem_confirmed_hit_i) | ID_load_use_hazard_i));
+    (mem_admit_busy & (buffer_valid_i | ID_is_mem_op_i | ID_load_use_hazard_i));
 
 // RAS-only clear: a pessimistic (never-less-restrictive) version of EX_clear
 // that drops the ~mem_confirmed_hit_i qualifier. mem_confirmed_hit_i only
@@ -196,8 +192,6 @@ assign ID_clear = redirect_flush | ras_redirect_valid_i;
 // mem_hold: truly frozen this cycle -- busy AND not the completion cycle
 // itself (see mem_writeback_valid_i above for why en can safely fire on the
 // completion cycle).
-wire mem_hold = mem_busy_reg_i & ~mem_writeback_valid_i;
-
 wire drain          = buffer_valid_i & ~mem_hold;
 wire normal_capture = ~mem_hold & ~buffer_valid_i & EX_en;
 

@@ -14,6 +14,15 @@ MODEL_FILE ?= bert_medium_int8.tflite
 MODEL_PROFILE ?= bert_stream_fe
 TENSOR_ARENA_SIZE ?= 8000000
 BERT_USE_NPU ?= 1
+BERT_USE_NPU_WRITEBACK ?= 1
+BERT_USE_NPU_FUSED_WRITEBACK ?= 0
+BERT_USE_NPU_ROW_WRITEBACK ?= 1
+BERT_NPU_RUNTIME_WRITEBACK_MODE ?= 0
+BERT_NPU_RUNTIME_ROW_WRITEBACK ?= 0
+BERT_USE_NPU_V2_FC ?= 1
+BERT_USE_NPU_V2_BMM ?= 1
+BERT_USE_NPU_ELEMWISE ?= $(BERT_USE_NPU)
+BERT_GEMM_V2_DIAGNOSTICS ?= 1
 USE_SOFTWARE_CFU ?= 0
 # ------------------
 
@@ -47,6 +56,7 @@ TFLM_SRC_STAMP := $(BUILD_DIR)/tflm_src.stamp
 TFLM_PATCH_DIR := tflm_patches
 TFLM_PATCH_FILES := $(shell find $(TFLM_PATCH_DIR) -type f 2>/dev/null)
 TFLM_PATCH_STAMP := $(BUILD_DIR)/tflm_patch.stamp
+ROW_WRITEBACK_CONFIG := $(BUILD_DIR)/row_writeback.flags
 APP_SRC_DIR := app
 PROJECT_SRC_DIR := project
 RUNTIME_DIR := runtime
@@ -77,7 +87,16 @@ COMMON_FLAGS := $(ARCH_FLAGS) -O3 -g -ffunction-sections -fdata-sections -fno-bu
                 -MMD -MP
 CFLAGS        := $(COMMON_FLAGS) -std=c11
 CXXFLAGS      := $(COMMON_FLAGS) -std=c++11 -fno-rtti -fno-exceptions -fpermissive
-CXXFLAGS      += -DBERT_USE_NPU=$(if $(filter 1,$(USE_SOFTWARE_CFU)),0,$(BERT_USE_NPU))
+CXXFLAGS      += -DBERT_USE_NPU=$(if $(filter 1,$(USE_SOFTWARE_CFU)),0,$(BERT_USE_NPU)) \
+                -DBERT_USE_NPU_WRITEBACK=$(BERT_USE_NPU_WRITEBACK) \
+                -DBERT_USE_NPU_ROW_WRITEBACK=$(BERT_USE_NPU_ROW_WRITEBACK) \
+                -DBERT_USE_NPU_FUSED_WRITEBACK=$(BERT_USE_NPU_FUSED_WRITEBACK) \
+                -DBERT_NPU_RUNTIME_ROW_WRITEBACK=$(BERT_NPU_RUNTIME_ROW_WRITEBACK) \
+                -DBERT_NPU_RUNTIME_WRITEBACK_MODE=$(BERT_NPU_RUNTIME_WRITEBACK_MODE)
+CXXFLAGS      += -DBERT_USE_NPU_V2_FC=$(BERT_USE_NPU_V2_FC) \
+                -DBERT_USE_NPU_V2_BMM=$(BERT_USE_NPU_V2_BMM) \
+                -DBERT_USE_NPU_ELEMWISE=$(if $(filter 1,$(USE_SOFTWARE_CFU)),0,$(if $(filter 0,$(BERT_USE_NPU)),0,$(BERT_USE_NPU_ELEMWISE))) \
+                -DBERT_GEMM_V2_DIAGNOSTICS=$(BERT_GEMM_V2_DIAGNOSTICS)
 APP_CXXFLAGS  := $(CXXFLAGS) $(DEFINES)
 LDFLAGS       := $(ARCH_FLAGS) -T $(LINKER_SCRIPT) -nostartfiles -Wl,--gc-sections -Wl,--no-relax
 LDLIBS        := -lm -lstdc++ -lc
@@ -264,7 +283,12 @@ $(STARTUP_OBJ): $(STARTUP_SRC)
 	$(CC) $(ARCH_FLAGS) -c $< -o $@
 
 ifeq ($(TFLM_MODEL_ENABLED),1)
-$(APP_CC_OBJS) $(TFLM_OBJS): $(TFLM_PATCH_STAMP)
+$(APP_CC_OBJS) $(TFLM_OBJS): $(TFLM_PATCH_STAMP) $(ROW_WRITEBACK_CONFIG)
+
+$(ROW_WRITEBACK_CONFIG): FORCE
+	@$(MKDIR) $(dir $@)
+	@printf '%s\n' '$(CXXFLAGS)' > "$@.tmp"
+	@if cmp -s "$@.tmp" "$@"; then rm -f "$@.tmp"; else mv -f "$@.tmp" "$@"; fi
 endif
 $(APP_CC_OBJS): FORCE
 

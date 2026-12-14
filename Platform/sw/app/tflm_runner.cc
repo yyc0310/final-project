@@ -4,6 +4,7 @@
 #include <stdio.h>
 #include <string.h>
 
+#include "bert_matmul.h"
 #include "model_data.h"
 #include "model_io.h"
 #include "perf.h"
@@ -25,7 +26,8 @@ extern void print_profile_summary();
 
 namespace {
 
-alignas(16) uint8_t tensor_arena[TENSOR_ARENA_SIZE];
+// Own complete edge cache lines for blocking accelerator DMA.
+alignas(32) uint8_t tensor_arena[TENSOR_ARENA_SIZE];
 
 // The registered BERT operators execute sequentially without nested invokes.
 class OperatorProfiler : public tflite::MicroProfilerInterface {
@@ -133,6 +135,18 @@ void RunInference(bool one_sample, bool profile = false) {
     model_io_prepare_input(input_1, sample_index);
 
     printf("Running inference...\n");
+#if BERT_NPU_RUNTIME_WRITEBACK_MODE
+    printf("NPU writeback mode: %s\n",
+           bert_accel::FusedWritebackMode() ? "fused" : "separate");
+#endif
+#if BERT_USE_NPU_ROW_WRITEBACK && BERT_NPU_RUNTIME_ROW_WRITEBACK
+    printf("FullyConnected writeback mode: %s\n",
+           bert_accel::RowWritebackMode() ? "row" : "group");
+#endif
+    bert_accel::WritebackCounters() = {};
+#if BERT_GEMM_V2_DIAGNOSTICS
+    bert_accel::gemm_v2::Counters() = {};
+#endif
     uint64_t start_cycles = perf_get_mcycle64();
     TfLiteStatus status = interpreter.Invoke();
     uint64_t cycles = perf_get_mcycle64() - start_cycles;
@@ -150,6 +164,24 @@ void RunInference(bool one_sample, bool profile = false) {
     printf("Output bytes: %u\n", (unsigned)output->bytes);
         
     model_io_verify_output(output, sample_index);
+    const auto writeback = bert_accel::WritebackCounters();
+    printf("NPU writeback matrices: %u complete, %u fallback\n",
+           writeback.completed, writeback.failed);
+#if BERT_GEMM_V2_DIAGNOSTICS
+    const auto& routes = bert_accel::gemm_v2::Counters();
+    printf("V2 routes: eligible=%u attempted=%u success=%u FC=%u BMM=%u RUN30=%u config_fail=%u run_fail=%u legacy=%u reference=%u\n",
+           routes.eligible, routes.attempted, routes.successful,
+           routes.by_operator[1], routes.by_operator[2], routes.commands30,
+           routes.configuration_failed, routes.run_failed, routes.legacy, routes.reference);
+    printf("V2 shape counts:");
+    for (unsigned i = 0; i < 7; ++i) printf(" %u", routes.shapes[i]);
+    putchar('\n');
+    for (unsigned i = 1; i < unsigned(bert_accel::gemm_v2::Reason::kCount); ++i) {
+      if (routes.reasons[i]) printf("V2/legacy reason %s: %u\n",
+          bert_accel::gemm_v2::ReasonName(static_cast<bert_accel::gemm_v2::Reason>(i)),
+          routes.reasons[i]);
+    }
+#endif
     print_duration(cycles);
   }
 

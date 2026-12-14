@@ -4,12 +4,13 @@ import os
 import shutil
 import subprocess
 import tempfile
+import argparse
 
 root = Path(__file__).resolve().parents[1]
 sw = root / "Platform/sw"
 
 
-def run(build):
+def run(build, suite="all"):
     src = build / "src"
     shutil.copytree(root / "tflite-micro", src, dirs_exist_ok=True)
     shutil.copytree(sw / "tflm_patches", src, dirs_exist_ok=True)
@@ -28,7 +29,9 @@ def run(build):
                 sw / "app", sw / "project", sw / "models"]
     flags = " ".join(f'-I"{p}"' for p in includes)
     flags += " -O3 -MMD -MP -ffunction-sections -fdata-sections"
-    flags += " -DBERT_USE_NPU=1 -DBERT_NPU_HOST_TEST=1"
+    flags += " -DBERT_USE_NPU=1 -DBERT_USE_NPU_WRITEBACK=1 -DBERT_NPU_HOST_TEST=1"
+    flags += " -DBERT_NPU_RUNTIME_WRITEBACK_MODE=1 -DBERT_USE_NPU_ROW_WRITEBACK=1"
+    flags += " -DBERT_NPU_RUNTIME_V2_MODE=1"
     objects = []
     rules = []
     for index, source in enumerate(sources):
@@ -43,11 +46,22 @@ def run(build):
                 + "".join(rules) + "-include $(wildcard *.d)\n")
     (build / "Makefile").write_text(makefile)
     subprocess.run(["make", "-j", os.environ.get("BERT_HOST_JOBS", "4")], cwd=build, check=True)
-    subprocess.run([build / "bert_public_host", sw / "models/bert_medium_int8.tflite"], check=True)
+    command = [build / "bert_public_host", sw / "models/bert_medium_int8.tflite"]
+    if suite != "all":
+        command.append(f"--{suite}-only")
+    subprocess.run(command, check=True)
 
 
 if __name__ == "__main__":
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--suite", choices=("all", "gemm", "fc", "fc-public", "bmm", "v2-public"), default="all")
+    parser.add_argument("--build-dir", type=Path)
+    args = parser.parse_args()
+    if args.build_dir:
+        args.build_dir.mkdir(parents=True, exist_ok=True)
+        run(args.build_dir.resolve(), args.suite)
+        raise SystemExit(0)
     build_root = root / "Platform/build"
     build_root.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix="bert-host.", dir=build_root) as directory:
-        run(Path(directory))
+        run(Path(directory), args.suite)
