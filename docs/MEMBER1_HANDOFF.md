@@ -22,10 +22,18 @@ without modifying any M3-owned files or protected platform/AXI files.
   `feat/member3-cpu-kernels-80mhz`)
 - **Production RTL/SW/test commit**: `975ec35cc4c99586c3161b65b861ef2b6bc93c73`
   (branch `feat/npu-elemwise-simd`)
-- **Documentation-only follow-up**: Updates `docs/MEMBER1_HANDOFF.md` and
-  `README.md` with zero RTL, software, Makefile, or test source changes relative
-  to `975ec35`. Consequently, the Arty A7 bitstream and firmware images verified
-  on hardware correspond byte-for-byte to `975ec35`.
+- **Documentation and review follow-ups**:
+  - `5cba295`: Added Milestone 2 to `docs/MEMBER1_HANDOFF.md` and the board
+    validation summary in `README.md`.
+  - Latest follow-up (addressing PR review): Added runtime `ProbeHardwareElemwise()`
+    compatibility detection in `Platform/sw/app/bert_elemwise.h` (safely
+    falling back to CPU when running on older bitstreams returning either `0`
+    or `1` on `funct3=1`), exposed `BERT_USE_NPU_ELEMWISE=0` in
+    `Platform/sw/Makefile`, added legacy fallback regressions in
+    `tests/elemwise_regression.cc`, updated Quick Start upgrade/disable
+    instructions in `README.md`, and archived the `975ec35` raw
+    timing/utilization reports and UART log in `975ec35_reports_and_logs.zip`.
+    Zero RTL or M3 files were modified relative to `975ec35`.
 
 ### 1. Hardware & software architecture summary
 
@@ -60,12 +68,18 @@ without modifying any M3-owned files or protected platform/AXI files.
 #### C. Driver & TFLM overlays (`Platform/sw/`)
 
 - `Platform/sw/app/bert_elemwise.h`: Implements `BERT_ELEMWISE_CMD_*` CFU
-  wrappers, 4×-unrolled 2-deep pipelined `lw` / `sw` + `PipeStep` loops using
-  `__attribute__((may_alias))` word accesses (verified via `objdump` to emit
-  zero `memcpy` calls under `-fno-builtin`), unaligned/odd-tail handling, a 2D
-  broadcast classifier covering 100% of BERT-Medium's 60 `MUL` + 18 `SUB` + 17
-  `SQUARED_DIFFERENCE` invocations (`0` fallbacks), plus ready-to-use
-  `TryAddInt8` / `TryAddInt8Broadcast` helpers for future M3 integration.
+  wrappers, runtime `ProbeHardwareElemwise()` / `HardwareAvailable()` probe
+  (verifying `funct7=0 -> 1`, `CFG_OUT/CFG_MODE -> 0`, and `EXEC_SYNC` INT8
+  product check once at startup so legacy bitstreams returning `0` or `1` fall
+  back safely to CPU kernels), 4×-unrolled 2-deep pipelined `lw` / `sw` +
+  `PipeStep` loops using `__attribute__((may_alias))` word accesses (verified
+  via `objdump` to emit zero `memcpy` calls under `-fno-builtin`),
+  unaligned/odd-tail handling, a 2D broadcast classifier covering 100% of
+  BERT-Medium's 60 `MUL` + 18 `SUB` + 17 `SQUARED_DIFFERENCE` invocations (`0`
+  fallbacks), plus ready-to-use `TryAddInt8` / `TryAddInt8Broadcast` helpers
+  for future M3 integration.
+- `Platform/sw/Makefile`: Exposes `BERT_USE_NPU_ELEMWISE ?= $(BERT_USE_NPU)`
+  (allowing `BERT_USE_NPU_ELEMWISE=0` builds while retaining CFU v2 GEMM).
 - `Platform/sw/tflm_patches/.../integer_ops/mul.h`, `reference/sub.h`,
   `micro/kernels/squared_difference.cc`: Wires BERT `MUL`, `SUB`, and
   `SQUARED_DIFFERENCE` directly to `bert_accel::elemwise`.
@@ -97,16 +111,21 @@ follow-up commit:
 | `Platform/hw/srcs/sources_1/imports/Backend_top.v` | `975ec35` | `ras_clear_fast` cutting `t_arr -> m_RAS -> fe_redirect_valid_r` |
 | `Platform/hw/srcs/sources_1/imports/ALU.v` | `975ec35` | Single-adder two's-complement subtraction and direct `ShAmt` |
 | `Platform/hw/srcs/sources_1/imports/ALU_top.v` | `975ec35` | Remove dead `Oper`/`invB` assignment in `ALU_LESS_THAN_SIGNED` |
-| `Platform/sw/app/bert_elemwise.h` | `975ec35` | 4-lane elementwise pipelined driver (`MUL`/`SUB`/`SQDIFF`/`ADD`) |
+| `Platform/sw/app/bert_elemwise.h` | `975ec35` + review fix | 4-lane elementwise pipelined driver + runtime `funct3=1` SIMD probe |
+| `Platform/sw/Makefile` | review fix | Expose `BERT_USE_NPU_ELEMWISE` build flag (default `$(BERT_USE_NPU)`) |
 | `Platform/sw/tflm_patches/tensorflow/lite/kernels/internal/reference/integer_ops/mul.h` | `975ec35` | TFLM `MUL` INT8 accelerator overlay |
 | `Platform/sw/tflm_patches/tensorflow/lite/kernels/internal/reference/sub.h` | `975ec35` | TFLM `SUB` INT8 accelerator overlay |
 | `Platform/sw/tflm_patches/tensorflow/lite/micro/kernels/squared_difference.cc` | `975ec35` | TFLM `SQUARED_DIFFERENCE` INT8 accelerator overlay |
 | `tests/npu_elemwise_test.cc` | `975ec35` | Standalone Verilator test (31,392 outputs, 256-LUT & delay 0..9 sweeps) |
-| `tests/elemwise_regression.cc` | `975ec35` | Bit-exact TFLM parity suite (`BERT_USE_NPU_ELEMWISE=1/0`) |
+| `tests/elemwise_regression.cc` | `975ec35` + review fix | Bit-exact TFLM parity suite (`BERT_USE_NPU_ELEMWISE=1/0` + legacy probe `0`/`1` fallback) |
 | `tests/npu_matmul_test.cc` | `975ec35` | Add `funct3=0` / `funct3=1` concurrent NPU integration test |
 | `tests/bert_public_host.cc` | `975ec35` | Add `funct3=1` host model, self-tests, and zero-fallback asserts |
-| `docs/MEMBER1_HANDOFF.md` | doc commit | Document Milestone 2 architecture, Vivado 80 MHz, provenance & board logs |
-| `README.md` | doc commit | Add 4-lane INT8 elementwise SIMD accelerator board validation section |
+| `docs/MEMBER1_HANDOFF.md` | `5cba295` + review fix | Document Milestone 2 architecture, Vivado 80 MHz, provenance & board logs |
+| `README.md` | `5cba295` + review fix | Add 4-lane INT8 elementwise SIMD results and upgrade/disable instructions |
+
+Note: RTL (`npu_elemwise.v`, `NPU.v`, CPU timing fixes) is byte-for-byte
+identical to `975ec35`. Raw post-route reports and UART capture are archived in
+`975ec35_reports_and_logs.zip`.
 
 ### 4. Verification results (`975ec35`)
 

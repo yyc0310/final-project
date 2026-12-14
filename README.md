@@ -19,6 +19,12 @@ make prog
 make run
 ```
 
+When upgrading from an earlier bitstream without the `funct3 = 1` elementwise
+SIMD engine (or after pulling RTL changes), always re-run `make prog` before
+`make run` so the FPGA carries the matching hardware. For safety, the
+elementwise driver also probes `funct3 = 1` once at startup and automatically
+falls back to the CPU reference kernels if an older bitstream is loaded.
+
 At the UART menu, enter `t` to run all five public cases or `b` to verify and
 time public case 0. Enter `c` to run case 0 with per-operator cycle and call
 counts. Use `b` for latency comparisons without profiling overhead.
@@ -34,6 +40,14 @@ the same bitstream:
 make -C Platform/sw -j4 all \
   BUILD_DIR="$PWD/Platform/build/sw-reference" BERT_USE_NPU=0
 python3 Platform/sw/upload.py Platform/build/sw-reference/main.bin
+```
+
+To build with the `funct3 = 1` elementwise SIMD driver disabled while keeping
+CFU v2 GEMM acceleration active:
+
+```sh
+make -C Platform/sw -j4 all \
+  BUILD_DIR="$PWD/Platform/build/sw-no-elemwise" BERT_USE_NPU_ELEMWISE=0
 ```
 
 Use a fresh bootloader session before each upload. Compare the same fixtures

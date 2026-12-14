@@ -38,6 +38,9 @@ inline Stats& Counters() {
 
 #if BERT_USE_NPU_ELEMWISE
 
+inline void ResetHardwareProbe();
+inline bool HardwareAvailable();
+
 namespace detail {
 
 typedef uint32_t aliased_u32 __attribute__((may_alias));
@@ -120,6 +123,25 @@ inline uint32_t BuildLut2(int32_t mult, int shift) {
 
 inline uint32_t ExecSync(uint32_t a, uint32_t b) {
   return cfu_op1_hw(BERT_ELEMWISE_CMD_EXEC_SYNC, a, b);
+}
+
+inline int8_t& HardwareProbeCache() {
+  static int8_t state = -1;
+  return state;
+}
+
+// Verify genuine funct3=1 elementwise SIMD hardware once per process.
+// Rejects legacy/stub bitstreams returning 0 (fails funct7=0 error check
+// and ExecSync product check) as well as bitstreams returning 1 (fails
+// CfgOut/CfgMode == 0 check), falling back safely to CPU reference kernels.
+inline bool ProbeHardwareElemwise() {
+  if (cfu_op1_hw(0, 0u, 0u) != 1u) return false;
+  if (CfgOut(1 << 30, 0, 0, -128, 127) != 0u) return false;
+  if (CfgMode(kOpMul, 0, 0, 0) != 0u) return false;
+  const uint32_t a = PackBytes4(2, 4, -6, 10);
+  const uint32_t b = PackBytes4(3, 5, 7, -9);
+  const uint32_t expected = PackBytes4(3, 10, -21, -45);
+  return ExecSync(a, b) == expected;
 }
 
 inline void PipePrime(uint32_t a, uint32_t b) {
@@ -613,6 +635,7 @@ inline bool ExecutePlan(const BroadcastPlan& plan, const int8_t* in1,
 }
 
 inline bool ConfigureMul(const tflite::ArithmeticParams& params) {
+  if (!HardwareAvailable()) return false;
   if (!ValidateCommonOutput(params)) return false;
   if (CfgOut(params.output_multiplier, params.output_shift,
              params.output_offset, params.quantized_activation_min,
@@ -624,6 +647,7 @@ inline bool ConfigureMul(const tflite::ArithmeticParams& params) {
 
 inline bool ConfigureLutOp(OpMode mode, int max_left_shift,
                            const tflite::ArithmeticParams& params) {
+  if (!HardwareAvailable()) return false;
   if (!ValidateLutInputs(params, max_left_shift)) return false;
   if (CfgOut(params.output_multiplier, params.output_shift,
              params.output_offset, params.quantized_activation_min,
@@ -644,6 +668,16 @@ inline bool ConfigureLutOp(OpMode mode, int max_left_shift,
 }
 
 }  // namespace detail
+
+inline void ResetHardwareProbe() { detail::HardwareProbeCache() = -1; }
+
+inline bool HardwareAvailable() {
+  int8_t& state = detail::HardwareProbeCache();
+  if (state < 0) {
+    state = detail::ProbeHardwareElemwise() ? 1 : 0;
+  }
+  return state != 0;
+}
 
 inline bool TryMulInt8Contiguous(int size, const tflite::ArithmeticParams& params,
                                  const int8_t* input1_data,
@@ -812,6 +846,9 @@ inline bool TrySquaredDifferenceInt8(bool requires_broadcast,
 }
 
 #else  // !BERT_USE_NPU_ELEMWISE
+
+inline void ResetHardwareProbe() {}
+inline bool HardwareAvailable() { return false; }
 
 inline bool TryMulInt8Contiguous(int, const tflite::ArithmeticParams&,
                                  const int8_t*, const int8_t*, int8_t*) {

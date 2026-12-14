@@ -26,10 +26,15 @@
 #undef reference_ops
 
 #if BERT_USE_NPU_ELEMWISE
+static int g_mock_legacy_ret = -1;
+
 // Self-contained host model of CUSTOM-0 funct3=1 (commands 1..9) matching npu_elemwise.v.
 uint32_t software_cfu_raw(uint32_t funct3, uint32_t command, CfuWord x,
                           CfuWord y) {
   assert(funct3 == 1);
+  if (g_mock_legacy_ret >= 0) {
+    return static_cast<uint32_t>(g_mock_legacy_ret);
+  }
   static int32_t out_mult = 0;
   static int out_shift = 0, out_off = 0, act_min = -128, act_max = 127;
   static uint32_t mode = 0, lshift = 0;
@@ -330,6 +335,45 @@ int main() {
     // Only the [2,1,4] vs [1,3,4] mul+sub fallback (2 fallbacks) should occur
     assert(ew.fallback == 2);
   }
+
+  // Verify runtime SIMD probe rejects legacy bitstreams returning 0 or 1 and
+  // falls back safely to CPU reference kernels without corrupting outputs.
+  for (int legacy_ret : {0, 1}) {
+    g_mock_legacy_ret = legacy_ret;
+    bert_accel::elemwise::ResetHardwareProbe();
+    assert(!bert_accel::elemwise::HardwareAvailable());
+
+    const int n = 17;
+    std::vector<int8_t> a(n), b(n), got_mul(n), exp_mul(n), got_sub(n), exp_sub(n), dummy(n);
+    std::uniform_int_distribution<int> dist(-128, 127);
+    for (int i = 0; i < n; ++i) {
+      a[i] = static_cast<int8_t>(dist(rng));
+      b[i] = static_cast<int8_t>(dist(rng));
+    }
+    const auto shape = sh({1, 1, 1, n});
+    const uint32_t fb_before = bert_accel::elemwise::Counters().fallback;
+
+    tflite::reference_integer_ops::Mul(mul_p, shape, a.data(), shape, b.data(),
+                                       shape, got_mul.data());
+    tflite::baseline_integer_ops::Mul(mul_p, shape, a.data(), shape, b.data(),
+                                      shape, exp_mul.data());
+    assert(got_mul == exp_mul);
+
+    tflite::reference_ops::Sub(sub_p, shape, a.data(), shape, b.data(),
+                               shape, got_sub.data());
+    tflite::baseline_ops::Sub(sub_p, shape, a.data(), shape, b.data(),
+                              shape, exp_sub.data());
+    assert(got_sub == exp_sub);
+
+    assert(!bert_accel::elemwise::TrySquaredDifferenceInt8(
+        false, sq_p, shape, a.data(), shape, b.data(), shape, dummy.data()));
+    assert(!bert_accel::elemwise::TryAddInt8Contiguous(
+        n, sub_p, a.data(), b.data(), dummy.data()));
+    assert(bert_accel::elemwise::Counters().fallback == fb_before + 4);
+  }
+  g_mock_legacy_ret = -1;
+  bert_accel::elemwise::ResetHardwareProbe();
+  assert(bert_accel::elemwise::HardwareAvailable());
 #endif
 
   std::printf("PASS elemwise_regression (BERT_USE_NPU_ELEMWISE=%d)\n",
