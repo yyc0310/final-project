@@ -4,6 +4,7 @@
 #include <stdio.h>
 #include <string.h>
 
+#include "bert_elemwise.h"
 #include "bert_matmul.h"
 #include "model_data.h"
 #include "model_io.h"
@@ -144,6 +145,7 @@ void RunInference(bool one_sample, bool profile = false) {
            bert_accel::RowWritebackMode() ? "row" : "group");
 #endif
     bert_accel::WritebackCounters() = {};
+    bert_accel::elemwise::Counters() = {};
 #if BERT_GEMM_V2_DIAGNOSTICS
     bert_accel::gemm_v2::Counters() = {};
 #endif
@@ -182,6 +184,10 @@ void RunInference(bool one_sample, bool profile = false) {
           routes.reasons[i]);
     }
 #endif
+    const auto& elementwise = bert_accel::elemwise::Counters();
+    printf("Elementwise routes: ADD=%u MUL=%u SUB=%u SQDIFF=%u fallback=%u\n",
+           elementwise.add_ok, elementwise.mul_ok, elementwise.sub_ok,
+           elementwise.sqdiff_ok, elementwise.fallback);
     print_duration(cycles);
   }
 

@@ -32,6 +32,7 @@ def run(build, suite="all"):
     flags += " -DBERT_USE_NPU=1 -DBERT_USE_NPU_WRITEBACK=1 -DBERT_NPU_HOST_TEST=1"
     flags += " -DBERT_NPU_RUNTIME_WRITEBACK_MODE=1 -DBERT_USE_NPU_ROW_WRITEBACK=1"
     flags += " -DBERT_NPU_RUNTIME_V2_MODE=1"
+    flags += " -DBERT_USE_NPU_ADD=1"
     objects = []
     rules = []
     for index, source in enumerate(sources):

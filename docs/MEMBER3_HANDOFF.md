@@ -92,3 +92,37 @@ and zero fallback. The unprofiled five-case Invoke cycle total decreased by
 | Shared 80 MHz bitstream | `2eb3123134060d4e871a60d7daacda3ec75a8090b7a726231bdddf24da8678e3` |
 | Baseline firmware | `ace9a77d91af99ef56a53df02ca8c1bc1b63a4f58479d0c8102295b65982448e` |
 | Optimized firmware | `dedfe73e20c7127a530bd8dcc79ae6b926044a51bbd5710aa9336c423b712c3d` |
+
+## OP_ADD follow-up on the PR #4 bitstream
+
+Commit `00c2ed8` connects the INT8 Add overlay to the existing four-lane
+elementwise CFU. The two firmware builds used the same model, compiler
+flags and original PR #4 80 MHz bitstream. The only build-flag difference
+was `BERT_USE_NPU_ADD=0` for CPU Add or `BERT_USE_NPU_ADD=1` for SIMD Add.
+Add defaults to the same setting as `BERT_USE_NPU_ELEMWISE`. To run the CPU
+Add control while keeping the other SIMD kernels enabled, build with
+`BERT_USE_NPU_ADD=0`. The runtime probe sends Add to the CPU kernel on older
+bitstreams.
+
+| Measurement | CPU Add cycles | SIMD Add cycles | Reduction |
+| --- | ---: | ---: | ---: |
+| Case 0 Add, 67 calls (menu `c`) | 339,491,615 | 43,267,144 | 87.26% |
+| Public case 0 (menu `t`) | 552,113,540 | 256,827,068 | 53.48% |
+| Public case 1 (menu `t`) | 552,063,136 | 256,750,372 | 53.49% |
+| Public case 2 (menu `t`) | 552,137,312 | 256,837,094 | 53.48% |
+| Public case 3 (menu `t`) | 552,163,609 | 256,897,733 | 53.47% |
+| Public case 4 (menu `t`) | 552,802,367 | 257,064,773 | 53.50% |
+| **Five-case Invoke total** | 2,761,279,964 | 1,284,377,040 | 53.49% |
+
+Both builds passed five golden checks with 890 CFU v2 GEMM offloads and zero
+fallback. SIMD Add handled 67 Add calls per inference. At 80 MHz the five-case
+Invoke time decreased from 34.516 s to 16.055 s. The host tests also verified
+Add fallback against the reference with the legacy CFU response mocked.
+
+| Artifact | SHA-256 |
+| --- | --- |
+| PR #4 80 MHz bitstream | `9e6aca1c86461d02b7aebf05c0635036460b40d474e74d957d919ac0b566fce2` |
+| CPU Add firmware | `dba7eea5a08d10186df04b4bc51a29d11d3c15de542bb8aef6cc340fe48ce712` |
+| SIMD Add firmware | `7507ebcdcc44366b19a98ac1c38913baba051865a22f44b2483511b905bf2bfa` |
+| CPU Add UART log | `9b062b799be3bd63185c688962b1c967b80b36249536a4ff277b9b1a733818ec` |
+| SIMD Add UART log | `88701e6c2a01b67b48228460f3fb18dcd032c91c60691b5c0440c0ba7bb8b440` |

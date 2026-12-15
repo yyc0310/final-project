@@ -21,6 +21,14 @@ limitations under the License.
 #include "tensorflow/lite/kernels/internal/common.h"
 #include "tensorflow/lite/kernels/internal/types.h"
 
+#ifndef BERT_USE_NPU_ADD
+#define BERT_USE_NPU_ADD 0
+#endif
+
+#if BERT_USE_NPU_ADD
+#include "bert_elemwise.h"
+#endif
+
 namespace tflite {
 namespace reference_integer_ops {
 
@@ -129,6 +137,13 @@ inline void Add(const ArithmeticParams& params,
   const int flat_size =
       MatchingElementsSize(input1_shape, input2_shape, output_shape);
 
+#if BERT_USE_NPU_ADD
+  if (bert_accel::elemwise::TryAddInt8Contiguous(
+          flat_size, params, input1_data, input2_data, output_data)) {
+    return;
+  }
+#endif
+
   // Amortize two 256-entry tables over large, contiguous INT8 additions.
   if (flat_size < 1024) {
     AddElementwise(flat_size, params, input1_data, input2_data, output_data);
@@ -161,6 +176,13 @@ inline void BroadcastAdd4DSlow(const ArithmeticParams& params,
                                const int8_t* input2_data,
                                const RuntimeShape& output_shape,
                                int8_t* output_data) {
+#if BERT_USE_NPU_ADD
+  if (bert_accel::elemwise::TryAddInt8Broadcast(
+          params, input1_shape, input1_data, input2_shape, input2_data,
+          output_shape, output_data)) {
+    return;
+  }
+#endif
   const int size = output_shape.FlatSize();
   if (size >= 1024) {
     const int lhs_size = input1_shape.FlatSize();

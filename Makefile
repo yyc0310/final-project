@@ -212,7 +212,7 @@ test-elemwise:
 	@set -e; \
 		build_dir=$$(mktemp -d "$(CURDIR)/Platform/build/elemwise_test.XXXXXX"); \
 		trap 'rm -rf "$$build_dir"' EXIT; \
-		$(CXX) -std=c++11 -O2 -UNDEBUG -DBERT_USE_NPU=1 \
+		$(CXX) -std=c++11 -O2 -UNDEBUG -DBERT_USE_NPU=1 -DBERT_USE_NPU_ADD=1 \
 			-IPlatform/sw/app -IPlatform/sw/tflm_patches -Itflite-micro \
 			-Itflite-micro/third_party/gemmlowp -Itflite-micro/third_party/ruy \
 			tests/elemwise_regression.cc \
