@@ -99,7 +99,10 @@ Commit `00c2ed8` connects the INT8 Add overlay to the existing four-lane
 elementwise CFU. The two firmware builds used the same model, compiler
 flags and original PR #4 80 MHz bitstream. The only build-flag difference
 was `BERT_USE_NPU_ADD=0` for CPU Add or `BERT_USE_NPU_ADD=1` for SIMD Add.
-The switch defaults to CPU Add.
+Add defaults to the same setting as `BERT_USE_NPU_ELEMWISE`. To run the CPU
+Add control while keeping the other SIMD kernels enabled, build with
+`BERT_USE_NPU_ADD=0`. The runtime probe sends Add to the CPU kernel on older
+bitstreams.
 
 | Measurement | CPU Add cycles | SIMD Add cycles | Reduction |
 | --- | ---: | ---: | ---: |
