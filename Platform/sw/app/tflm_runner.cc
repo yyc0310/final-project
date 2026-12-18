@@ -175,6 +175,10 @@ void RunInference(bool one_sample, bool profile = false) {
            routes.eligible, routes.attempted, routes.successful,
            routes.by_operator[1], routes.by_operator[2], routes.commands30,
            routes.configuration_failed, routes.run_failed, routes.legacy, routes.reference);
+    printf("V2 CBO: enabled=%u skipped_B_lines=%u skipped_bias_lines=%u\n",
+           (unsigned)BERT_GEMM_V2_SKIP_MODEL_CLEAN,
+           (unsigned)routes.skipped_b_lines,
+           (unsigned)routes.skipped_bias_lines);
     printf("V2 shape counts:");
     for (unsigned i = 0; i < 7; ++i) printf(" %u", routes.shapes[i]);
     putchar('\n');
