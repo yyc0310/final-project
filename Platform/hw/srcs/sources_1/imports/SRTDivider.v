@@ -11,21 +11,40 @@ module SRTDivider (
     output wire DIV_done
 );
 
+    // 1-cycle input pipeline register to isolate EX forwarding from abs/DivideLeftShift
+    reg        s0_start;
+    reg [31:0] s0_remainder;
+    reg [31:0] s0_divisor;
+    reg [2:0]  s0_ctrl;
+
+    always @(posedge clk or negedge rst_n) begin
+        if (!rst_n) s0_start <= 1'b0;
+        else        s0_start <= start;
+    end
+
+    always @(posedge clk) begin
+        if (start) begin
+            s0_remainder <= remainder;
+            s0_divisor   <= divisor;
+            s0_ctrl      <= MUL_DIV_ctrl;
+        end
+    end
+
     // start
     wire unsign;
     wire rem;
-    assign unsign = MUL_DIV_ctrl[0];
-    assign rem = MUL_DIV_ctrl[1];
+    assign unsign = s0_ctrl[0];
+    assign rem = s0_ctrl[1];
 
     wire remainder_sign;
     wire divisor_sign;
-    assign remainder_sign = remainder[31];
-    assign divisor_sign = divisor[31];
+    assign remainder_sign = s0_remainder[31];
+    assign divisor_sign = s0_divisor[31];
 
     wire [31:0] abs_remainder;
     wire [31:0] abs_divisor;
-    assign abs_remainder = remainder_sign & (~unsign) ? -remainder : remainder;
-    assign abs_divisor = divisor_sign & (~unsign) ? -divisor : divisor;
+    assign abs_remainder = remainder_sign & (~unsign) ? -s0_remainder : s0_remainder;
+    assign abs_divisor = divisor_sign & (~unsign) ? -s0_divisor : s0_divisor;
 
     // for normalize
     wire [65:0] r_o [3:0];
@@ -109,8 +128,8 @@ module SRTDivider (
     DIV_Reg m_DIV_0_Reg(
         .clk(clk),
         .rst_n(rst_n),
-        .start_i(start),
-        .r_i(remainder),
+        .start_i(s0_start),
+        .r_i(s0_remainder),
         .d_i(d_o[0]),
         .neg_d_i(-d_o[0]),
         .r_1_i(r_o[0]),

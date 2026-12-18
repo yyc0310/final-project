@@ -73,7 +73,7 @@ module dcache_pro (
     reg [31:0] hold_data_i;
     reg [ 3:0] hold_mask;
     reg        hold_cpu_rd, hold_cpu_wr;
-    reg        hold_flush, hold_wb, hold_inv;
+    reg        hold_flush, hold_wb, hold_inv, hold_is_cbo, hold_is_wb_fl;
 
     // Replacement / eviction / fill state
     reg [ 1:0] evict_way_r;
@@ -109,16 +109,33 @@ module dcache_pro (
     wire [ 2:0] plru_q;
 
     // Combinational match & victim logic (evaluated in TAG_CHK / CL_SCAN)
+    // Fold way_vld into the 18-bit tag equality compare and balance the hit-data mux.
     wire [3:0] match = {
-        way_vld[3] & (way_tag[3] == hold_tag_i),
-        way_vld[2] & (way_tag[2] == hold_tag_i),
-        way_vld[1] & (way_tag[1] == hold_tag_i),
-        way_vld[0] & (way_tag[0] == hold_tag_i)
+        ({way_vld[3], way_tag[3]} == {1'b1, hold_tag_i}),
+        ({way_vld[2], way_tag[2]} == {1'b1, hold_tag_i}),
+        ({way_vld[1], way_tag[1]} == {1'b1, hold_tag_i}),
+        ({way_vld[0], way_tag[0]} == {1'b1, hold_tag_i})
     };
     wire [3:0] vld_vec = {way_vld[3], way_vld[2], way_vld[1], way_vld[0]};
     wire [3:0] dty_vec = {way_dty[3], way_dty[2], way_dty[1], way_dty[0]};
     wire       hit_any = |match;
     wire       hit_dirty = |(match & dty_vec);
+
+    // Dedicated low-fanout control comparator isolated from the 302-load data/WB match net.
+    wire [3:0] ctrl_match;
+    (* dont_touch = "yes" *) dcache_tag_cmp u_ctrl_tag_cmp (
+        .tag0     (way_tag[0]),
+        .tag1     (way_tag[1]),
+        .tag2     (way_tag[2]),
+        .tag3     (way_tag[3]),
+        .vld_vec  (vld_vec),
+        .hold_tag (hold_tag_i),
+        .match_o  (ctrl_match)
+    );
+    wire ctrl_hit_any = |ctrl_match;
+    wire dirty_01     = (ctrl_match[0] & dty_vec[0]) | (ctrl_match[1] & dty_vec[1]);
+    wire dirty_23     = (ctrl_match[2] & dty_vec[2]) | (ctrl_match[3] & dty_vec[3]);
+    reg  tag_chk_always_done_r, tag_chk_wb_fl_r, tag_chk_norm_r;
 
     reg [1:0] hit_way;
     always @(*) begin
@@ -156,29 +173,23 @@ module dcache_pro (
 
     assign clean_done_o = (cs == CL_DONE);
     assign dcache_rdy_o = (cs == IDLE);
-    assign hit_o = (cs == TAG_CHK) & ~hold_inv & ~hold_flush & ~hold_wb & hit_any;
-
-    wire tag_chk_completes =
-        hold_inv ||
-        ((hold_flush || hold_wb) && !hit_dirty) ||
-        (!hold_inv && !hold_flush && !hold_wb && hit_any);
+    assign hit_o = (cs == TAG_CHK) & ~hold_is_cbo & ctrl_hit_any;
 
     assign dcache_data_vld_o =
-        ((cs == TAG_CHK) && tag_chk_completes) ||
-        (cs == RECOMP) ||
-        (cs == CBO_DONE);
+        tag_chk_always_done_r |
+        (tag_chk_wb_fl_r & ~dirty_01 & ~dirty_23) |
+        (tag_chk_norm_r & ctrl_hit_any);
+
+    wire [31:0] way01_data = match[1] ? way_cpu_data[1] : way_cpu_data[0];
+    wire [31:0] way23_data = match[3] ? way_cpu_data[3] : way_cpu_data[2];
+    wire        sel_hi_way = match[2] | match[3];
+    wire [31:0] hit_data_w = sel_hi_way ? way23_data : way01_data;
 
     always @(*) begin
         if (cs == RECOMP)
             cpu_data_o = fill_word_r;
-        else if (match[3])
-            cpu_data_o = way_cpu_data[3];
-        else if (match[2])
-            cpu_data_o = way_cpu_data[2];
-        else if (match[1])
-            cpu_data_o = way_cpu_data[1];
         else
-            cpu_data_o = way_cpu_data[0];
+            cpu_data_o = hit_data_w;
     end
 
     // State register
@@ -277,6 +288,8 @@ module dcache_pro (
             hold_flush    <= 1'b0;
             hold_wb       <= 1'b0;
             hold_inv      <= 1'b0;
+            hold_is_cbo   <= 1'b0;
+            hold_is_wb_fl <= 1'b0;
             evict_way_r   <= 2'd0;
             evict_tag_r   <= 17'd0;
             hold_plru_r   <= 3'd0;
@@ -286,7 +299,15 @@ module dcache_pro (
             walk_way      <= 2'd0;
             walk_tag      <= 17'd0;
             d_exception   <= 2'd0;
+            tag_chk_always_done_r <= 1'b0;
+            tag_chk_wb_fl_r       <= 1'b0;
+            tag_chk_norm_r        <= 1'b0;
         end else begin
+            tag_chk_always_done_r <= ((ns == TAG_CHK) && (invalidate_i & cbo_req_edge)) ||
+                                     (ns == RECOMP) || (ns == CBO_DONE);
+            tag_chk_wb_fl_r       <= (ns == TAG_CHK) && ((flush_i | writeback_i) & cbo_req_edge);
+            tag_chk_norm_r        <= (ns == TAG_CHK) && ~cbo_req_edge;
+
             if (!cbo_req_level)
                 cbo_seen <= 1'b0;
             else if ((cs == IDLE) && !clean_all_i && cbo_req_edge)
@@ -309,6 +330,8 @@ module dcache_pro (
                         hold_flush    <= flush_i & cbo_req_edge;
                         hold_wb       <= writeback_i & cbo_req_edge;
                         hold_inv      <= invalidate_i & cbo_req_edge;
+                        hold_is_cbo   <= cbo_req_edge;
+                        hold_is_wb_fl <= (flush_i | writeback_i) & cbo_req_edge;
                     end
                 end
                 TAG_CHK: begin
@@ -497,4 +520,19 @@ module dcache_pro (
         end
     endgenerate
 
+endmodule
+
+module dcache_tag_cmp (
+    input  [16:0] tag0,
+    input  [16:0] tag1,
+    input  [16:0] tag2,
+    input  [16:0] tag3,
+    input  [ 3:0] vld_vec,
+    input  [16:0] hold_tag,
+    output [ 3:0] match_o
+);
+    assign match_o[0] = ({vld_vec[0], tag0} == {1'b1, hold_tag});
+    assign match_o[1] = ({vld_vec[1], tag1} == {1'b1, hold_tag});
+    assign match_o[2] = ({vld_vec[2], tag2} == {1'b1, hold_tag});
+    assign match_o[3] = ({vld_vec[3], tag3} == {1'b1, hold_tag});
 endmodule

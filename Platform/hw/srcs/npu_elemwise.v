@@ -46,9 +46,11 @@ module npu_elemwise (
     reg       ex_sq_vld;
     reg       ex_s2_vld;
     reg       ex_s3_vld;
+    reg       ex_s3a_vld;
     reg       ex_s4_vld;
     reg       b_issue;
     reg       b_vld_s2;
+    reg       b_vld_s3a;
     reg       b_vld_s3;
     reg       b_vld_s4;
 
@@ -72,6 +74,7 @@ module npu_elemwise (
     reg signed [8:0]  build_off;
     reg [7:0]         b_idx;
     reg [7:0]         b_idx_s2;
+    reg [7:0]         b_idx_s3a;
     reg [7:0]         b_idx_s3;
     reg [7:0]         b_idx_s4;
 
@@ -117,6 +120,10 @@ module npu_elemwise (
     reg signed [31:0] lut2_rd       [0:3];
     reg signed [31:0] s1b_addsub    [0:3];
     reg signed [31:0] s2_req_in     [0:3];
+    (* use_dsp = "yes" *) reg signed [33:0] s3a_ll [0:3];
+    (* use_dsp = "yes" *) reg signed [32:0] s3a_hl [0:3];
+    (* use_dsp = "yes" *) reg signed [32:0] s3a_lh [0:3];
+    (* use_dsp = "yes" *) reg signed [31:0] s3a_hh [0:3];
     reg signed [63:0] s3_prod       [0:3];
     reg signed [31:0] s4_shifted_hm [0:3];
     reg               s4_round_up   [0:3];
@@ -229,12 +236,31 @@ module npu_elemwise (
                     s2_req_in[k] <= pre_shift_w <<< shift_amt_w;
             end
 
-            // Stage 3: Signed 32x32 -> 64-bit product (Lane 0 shares multiplier with LUT builder)
+            // Stage 3a: 4 parallel 17x17 DSP48E1 partial products (lane_mult_s2 >= 0)
             wire               use_build_s2 = (k == 0) && b_vld_s2;
             wire signed [31:0] lane_mult_s2 = use_build_s2 ? build_mult : cfg_out_mult;
+            wire signed [16:0] a_lo_s2 = $signed({1'b0, s2_req_in[k][15:0]});
+            wire signed [15:0] a_hi_s2 = $signed(s2_req_in[k][31:16]);
+            wire signed [16:0] b_lo_s2 = $signed({1'b0, lane_mult_s2[15:0]});
+            wire signed [15:0] b_hi_s2 = $signed({1'b0, lane_mult_s2[30:16]});
             always @(posedge clk) begin
-                if (ex_s2_vld || use_build_s2)
-                    s3_prod[k] <= s2_req_in[k] * lane_mult_s2;
+                if (ex_s2_vld || use_build_s2) begin
+                    s3a_ll[k] <= a_lo_s2 * b_lo_s2;
+                    s3a_hl[k] <= a_hi_s2 * b_lo_s2;
+                    s3a_lh[k] <= a_lo_s2 * b_hi_s2;
+                    s3a_hh[k] <= a_hi_s2 * b_hi_s2;
+                end
+            end
+
+            // Stage 3b: Combine partial products into signed 64-bit product
+            wire               use_build_s3a = (k == 0) && b_vld_s3a;
+            wire signed [63:0] term_ll_s3a = $signed({{30{1'b0}}, s3a_ll[k]});
+            wire signed [63:0] term_hl_s3a = $signed({{15{s3a_hl[k][32]}}, s3a_hl[k], 16'd0});
+            wire signed [63:0] term_lh_s3a = $signed({{15{s3a_lh[k][32]}}, s3a_lh[k], 16'd0});
+            wire signed [63:0] term_hh_s3a = $signed({s3a_hh[k], 32'd0});
+            always @(posedge clk) begin
+                if (ex_s3a_vld || use_build_s3a)
+                    s3_prod[k] <= (term_ll_s3a + term_hh_s3a) + (term_hl_s3a + term_lh_s3a);
             end
 
             // Stage 4: Nudge, extract high 32 bits, arithmetic right-shift & POT rounding
@@ -282,34 +308,39 @@ module npu_elemwise (
             ex_add_vld        <= 1'b0;
             ex_sq_vld         <= 1'b0;
             ex_s2_vld         <= 1'b0;
+            ex_s3a_vld        <= 1'b0;
             ex_s3_vld         <= 1'b0;
             ex_s4_vld         <= 1'b0;
             b_issue           <= 1'b0;
             b_vld_s2          <= 1'b0;
+            b_vld_s3a         <= 1'b0;
             b_vld_s3          <= 1'b0;
             b_vld_s4          <= 1'b0;
         end else begin
             cmd_done  <= 1'b0;
 
             // Default execution pipeline advance
-            // OP_MUL:        s1 -> s2 -> s3 -> s4              (4 cycles)
-            // OP_ADD/OP_SUB: s1 -> add -> s2 -> s3 -> s4       (5 cycles)
-            // OP_SQDIFF:     s1 -> add -> sq -> s2 -> s3 -> s4 (6 cycles)
+            // OP_MUL:        s1 -> s2 -> s3a -> s3 -> s4              (5 cycles)
+            // OP_ADD/OP_SUB: s1 -> add -> s2 -> s3a -> s3 -> s4       (6 cycles)
+            // OP_SQDIFF:     s1 -> add -> sq -> s2 -> s3a -> s3 -> s4 (7 cycles)
             ex_s1_vld  <= launch_en;
             ex_add_vld <= ex_s1_vld && (cfg_op_mode != OP_MUL);
             ex_sq_vld  <= ex_add_vld && (cfg_op_mode == OP_SQDIFF);
             ex_s2_vld  <= (ex_s1_vld && (cfg_op_mode == OP_MUL)) ||
                           (ex_add_vld && (cfg_op_mode != OP_SQDIFF)) ||
                           ex_sq_vld;
-            ex_s3_vld  <= ex_s2_vld;
+            ex_s3a_vld <= ex_s2_vld;
+            ex_s3_vld  <= ex_s3a_vld;
             ex_s4_vld  <= ex_s3_vld;
 
             // Default LUT build pipeline advance
-            b_vld_s2 <= 1'b0;
-            b_vld_s3 <= b_vld_s2;
-            b_vld_s4 <= b_vld_s3;
-            b_idx_s3 <= b_idx_s2;
-            b_idx_s4 <= b_idx_s3;
+            b_vld_s2  <= 1'b0;
+            b_vld_s3a <= b_vld_s2;
+            b_vld_s3  <= b_vld_s3a;
+            b_vld_s4  <= b_vld_s3;
+            b_idx_s3a <= b_idx_s2;
+            b_idx_s3  <= b_idx_s3a;
+            b_idx_s4  <= b_idx_s3;
 
             case (state)
                 ST_IDLE: begin

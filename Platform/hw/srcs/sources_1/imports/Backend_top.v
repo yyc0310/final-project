@@ -129,8 +129,11 @@ wire        control_resolved = EX_pc_valid_out && EX_done &&
 wire        EX_is_jalr = EX_is_j_out &&
                          ((EX_inst_out & `INST_JALR_MASK) == `INST_JALR);
 wire        control_taken = EX_is_j_out || (EX_is_br_out && br_taken);
-wire [31:0] control_target = {ALU_out[31:2], 2'b00};
-wire [31:0] control_next_pc = control_taken ? control_target : EX_pc_p4_out;
+// Decouple direct branch/JAL target and BTB update target from EX ALU/Barrel-shifter output.
+wire [31:0] direct_target_raw = EX_pc_out + EX_imm_out;
+wire [31:0] direct_target     = {direct_target_raw[31:2], 2'b00};
+wire [31:0] control_target    = EX_is_jalr ? {EX_mem_addr_out[31:2], 2'b00} : direct_target;
+wire [31:0] control_next_pc   = control_taken ? control_target : EX_pc_p4_out;
 
 // Conditional branches compare only the predicted and resolved directions.
 // Direct JAL targets are invariant, so a BTB hit needs no EX target compare.
@@ -154,6 +157,7 @@ wire redirect_flush = control_mispredict | fencei_flush;
 // RAS speculative redirect -- see RAS.v's header comment for why this is
 // guaranteed mutually exclusive with redirect_flush firing the same cycle.
 wire ras_predict_valid;
+wire ras_predict_raw;
 wire [31:0] ras_predict_pc;
 
 // EX_done says three things at once: "my unit finished", "I am a bubble" and
@@ -166,6 +170,7 @@ wire EX_has_result = EX_done && EX_pc_valid_out && EX_is_impl_out;
 // works from, and the enables/clears it hands back.
 wire pc_en, ID_en, ID_clear, EX_en, EX_clear, MEM_en, MEM_clear, WB_en, WB_clear;
 wire ras_clear;
+wire ras_stall_clear;
 wire ras_clear_fast;
 
 // Register frontend-facing redirect/invalidate signals by 1 cycle to break the
@@ -179,7 +184,7 @@ always @(posedge clk or negedge rst_n) begin
         fe_redirect_pc_r    <= 32'd0;
         fe_invalidate_r     <= 1'b0;
     end else begin
-        fe_redirect_valid_r <= redirect_flush | ras_predict_valid;
+        fe_redirect_valid_r <= redirect_flush | ras_predict_raw;
         fe_redirect_pc_r    <= redirect_flush
             ? (control_mispredict ? control_next_pc : EX_pc_p4_out)
             : ras_predict_pc;
@@ -213,7 +218,7 @@ assign resolve_is_branch_o = control_resolved && EX_is_br_out;
 assign resolve_is_jump_o   = control_resolved && EX_is_j_out && !EX_is_jalr;
 assign resolve_taken_o     = control_taken;
 assign resolve_pc_o        = EX_pc_out;
-assign resolve_target_o    = control_target;
+assign resolve_target_o    = direct_target;
 
 PipelineCtrl m_PipelineCtrl(
     .redirect_flush (redirect_flush), .inst_rdy_i     (fe_inst_rdy),
@@ -223,7 +228,7 @@ PipelineCtrl m_PipelineCtrl(
     .buffer_valid_i (buffer_pending_now_or_soon), .ID_is_mem_op_i (ID_is_mem_op),
     .mem_confirmed_hit_i (mem_confirmed_hit),
     .ID_load_use_hazard_i (ID_reads_pending_load),
-    .ras_redirect_valid_i (ras_predict_valid),
+    .ras_redirect_valid_i (ras_predict_raw),
 
     .req_inst_o (req_inst_o),
     .pc_en      (pc_en),
@@ -267,11 +272,11 @@ Decode m_ID(
 // execution result, since EX_jalr_mispredicted's fallback still applies).
 RAS m_RAS(
     .clk        (clk), .rst_n      (rst_n),
-    .en         (EX_en), .clear      (ras_clear_fast),
+    .en         (EX_en), .clear      (ras_clear_fast), .stall_clear (ras_stall_clear),
     .id_valid   (ID_pc_valid_out), .id_inst    (ID_inst_out),
     .id_rd      (decode_rd), .id_rs1     (decode_rs1),
     .id_pc_p4   (ID_pc_p4_out),
-    .predict_valid_o (ras_predict_valid), .predict_pc_o    (ras_predict_pc)
+    .predict_valid_o (ras_predict_valid), .predict_valid_raw_o (ras_predict_raw), .predict_pc_o (ras_predict_pc)
 );
 
 // Prediction metadata follows the same enables and clears as the instruction
@@ -342,7 +347,7 @@ Exec m_EX(
     .rs1_i            (decode_rs1), .rs2_i            (decode_rs2), .rs3_i            (decode_rs3),
     .reg_wr_en_i      (reg_wr_en), .reg_w_sel_i      (reg_w_sel), .mem_rd_en_i      (mem_rd_en),
     .mem_wr_en_i      (mem_wr_en), .mem_ctrl_i       (mem_ctrl), .is_j_i           (is_j),
-    .is_br_i          (is_br), .ras_predicted_i (ras_predict_valid), .ras_predicted_pc_i (ras_predict_pc),
+    .is_br_i          (is_br), .ras_predicted_i (ras_predict_raw), .ras_predicted_pc_i (ras_predict_pc),
     .jalr_target_valid_i (id_jalr_target_valid), .jalr_target_i (id_jalr_target),
     .cmp_op_i         (cmp_op), .ALU_sel1_i       (ALU_sel1),
     .ALU_sel2_i       (ALU_sel2), .ALU_ctrl_i       (ALU_ctrl), .is_MUL_DIV_i     (is_MUL_DIV),
@@ -449,11 +454,6 @@ wire EX_live_reg_wr_en = EX_reg_wr_en_out & EX_pc_valid_out & EX_is_impl_out & ~
 wire        pending_pc_valid, pending_is_impl, pending_reg_wr_en;
 wire [31:0] pending_pc_p4, pending_result;
 wire [ 4:0] pending_rd;
-wire        pending_mem_rd_en, pending_mem_wr_en;
-wire [ 3:0] pending_mem_ctrl;
-wire [31:0] pending_mem_addr, pending_mem_data_wr, pending_inst, pending_rb_data;
-wire [ 3:0] pending_mem_mask;
-wire        pending_mem_cacheable, pending_mem_fast_eligible;
 
 // Hold pending buffer capture/drain gated by mem_hold (mem_busy & ~mem_writeback_valid)
 // so a retiring mem op never collides with pending buffer drain.
@@ -479,30 +479,12 @@ assign buffer_valid = buffer_valid_r;
 // deliberately keep using the raw, registered buffer_valid.
 assign buffer_pending_now_or_soon = buffer_valid | buffer_wr_en;
 
-EX_MEM_Reg m_EX_pending(
-    .clk (clk), .rst_n (rst_n),
-    .en    (buffer_wr_en), .clear (1'b0),
-
-    .pc_valid_i  (EX_pc_valid_out), .is_impl_i   (EX_is_impl_out),
-    .pc_p4_i     (EX_pc_p4_out), .rd_i        (EX_rd_out),
-    .reg_wr_en_i (EX_live_reg_wr_en), .result_i    (EX_result_r),
-
-    .mem_rd_en_i    (EX_mem_rd_en_out), .mem_wr_en_i    (EX_mem_wr_en_out),
-    .mem_ctrl_i     (EX_mem_ctrl_out), .mem_addr_i     (EX_mem_addr_out),
-    .mem_mask_i     (EX_mem_mask_out), .mem_data_wr_i  (EX_mem_data_wr_out),
-    .inst_i         (EX_inst_out), .rb_data_i      (EX_fwd_data2),
-    .mem_cacheable_i (EX_mem_cacheable_out), .mem_fast_eligible_i (EX_mem_fast_eligible_out),
-
-    .pc_valid_o  (pending_pc_valid), .is_impl_o   (pending_is_impl),
-    .pc_p4_o     (pending_pc_p4), .rd_o        (pending_rd),
-    .reg_wr_en_o (pending_reg_wr_en), .result_o    (pending_result),
-
-    .mem_rd_en_o    (pending_mem_rd_en), .mem_wr_en_o    (pending_mem_wr_en),
-    .mem_ctrl_o     (pending_mem_ctrl), .mem_addr_o     (pending_mem_addr),
-    .mem_mask_o     (pending_mem_mask), .mem_data_wr_o  (pending_mem_data_wr),
-    .inst_o         (pending_inst), .rb_data_o      (pending_rb_data),
-    .mem_cacheable_o (pending_mem_cacheable), .mem_fast_eligible_o (pending_mem_fast_eligible)
-);
+PipelineRegister #(.WIDTH( 1)) m_pend_pc_valid  (.clk(clk), .rst_n(rst_n), .clear(1'b0), .en(buffer_wr_en), .data_i(EX_pc_valid_out),   .data_o(pending_pc_valid));
+PipelineRegister #(.WIDTH( 1)) m_pend_is_impl   (.clk(clk), .rst_n(rst_n), .clear(1'b0), .en(buffer_wr_en), .data_i(EX_is_impl_out),    .data_o(pending_is_impl));
+PipelineRegister #(.WIDTH(32)) m_pend_pc_p4     (.clk(clk), .rst_n(rst_n), .clear(1'b0), .en(buffer_wr_en), .data_i(EX_pc_p4_out),      .data_o(pending_pc_p4));
+PipelineRegister #(.WIDTH( 5)) m_pend_rd        (.clk(clk), .rst_n(rst_n), .clear(1'b0), .en(buffer_wr_en), .data_i(EX_rd_out),         .data_o(pending_rd));
+PipelineRegister #(.WIDTH( 1)) m_pend_reg_wr_en (.clk(clk), .rst_n(rst_n), .clear(1'b0), .en(buffer_wr_en), .data_i(EX_live_reg_wr_en), .data_o(pending_reg_wr_en));
+PipelineRegister #(.WIDTH(32)) m_pend_result    (.clk(clk), .rst_n(rst_n), .clear(1'b0), .en(buffer_wr_en), .data_i(EX_result_r),       .data_o(pending_result));
 
 // EX_MEM_Reg's real input: the buffer's held content on a drain cycle
 // (PipelineCtrl.v's MEM_en only fires via "drain" when buffer_valid is set,
@@ -520,16 +502,16 @@ EX_MEM_Reg m_EX_MEM(
 
     // mem request payload -- held steady by MEM_en's mem_busy_reg_i freeze
     // (see PipelineCtrl.v) for as long as this access is in flight.
-    .mem_rd_en_i    (buffer_valid ? pending_mem_rd_en   : EX_mem_rd_en_out),
-    .mem_wr_en_i    (buffer_valid ? pending_mem_wr_en   : EX_mem_wr_en_out),
-    .mem_ctrl_i     (buffer_valid ? pending_mem_ctrl    : EX_mem_ctrl_out),
-    .mem_addr_i     (buffer_valid ? pending_mem_addr    : EX_mem_addr_out),
-    .mem_mask_i     (buffer_valid ? pending_mem_mask    : EX_mem_mask_out),
-    .mem_data_wr_i  (buffer_valid ? pending_mem_data_wr : EX_mem_data_wr_out),
-    .inst_i         (buffer_valid ? pending_inst        : EX_inst_out),
-    .rb_data_i      (buffer_valid ? pending_rb_data     : EX_fwd_data2),
-    .mem_cacheable_i (buffer_valid ? pending_mem_cacheable : EX_mem_cacheable_out),
-    .mem_fast_eligible_i (buffer_valid ? pending_mem_fast_eligible : EX_mem_fast_eligible_out),
+    .mem_rd_en_i         (buffer_valid ? 1'b0 : EX_mem_rd_en_out),
+    .mem_wr_en_i         (buffer_valid ? 1'b0 : EX_mem_wr_en_out),
+    .mem_ctrl_i          (buffer_valid ? 4'd0 : EX_mem_ctrl_out),
+    .mem_addr_i          (EX_mem_addr_out),
+    .mem_mask_i          (EX_mem_mask_out),
+    .mem_data_wr_i       (EX_mem_data_wr_out),
+    .inst_i              (EX_inst_out),
+    .rb_data_i           (EX_fwd_data2),
+    .mem_cacheable_i     (buffer_valid ? 1'b0 : EX_mem_cacheable_out),
+    .mem_fast_eligible_i (buffer_valid ? 1'b0 : EX_mem_fast_eligible_out),
 
     .pc_valid_o  (MEM_pc_valid), .is_impl_o   (MEM_is_impl),
     .pc_p4_o     (MEM_pc_p4), .rd_o        (MEM_rd),
@@ -667,8 +649,8 @@ assign mem_pending_now_or_soon = mem_busy | mem_req;
 // m_RAS -> ras_predict_valid -> fe_redirect_valid_r / ID_clear.
 // Strictly >= buffer_pending_now_or_soon, preserving the no-double-fire invariant.
 wire ras_buffer_pessimistic = buffer_valid | (mem_busy & EX_has_result & ~EX_is_mem_op);
-assign ras_clear_fast = redirect_flush |
-    (mem_pending_now_or_soon & (ras_buffer_pessimistic | ID_is_mem_op | ID_reads_pending_load));
+assign ras_stall_clear = mem_pending_now_or_soon & (ras_buffer_pessimistic | ID_is_mem_op | ID_reads_pending_load);
+assign ras_clear_fast = redirect_flush | ras_stall_clear;
 
 // ---- WB input mux ----
 // is_impl/pc_valid/pc_p4/rd no longer need a branch at all: EX_MEM_Reg is now
@@ -692,7 +674,7 @@ wire        wb_pc_valid   = MEM_pc_valid;
 wire [31:0] wb_pc_p4      = MEM_pc_p4;
 wire [4:0]  wb_rd         = MEM_rd;
 wire        wb_reg_wr_en  = mem_writeback_valid ? MEM_mem_rd_en : MEM_reg_wr_en;
-wire [31:0] wb_result     = mem_writeback_valid ? mem_writeback_value : MEM_result;
+wire [31:0] wb_result     = mem_busy ? mem_writeback_value : MEM_result;
 
 dcache_pro m_dcache (
     .clk               (clk), .rst_n             (rst_n), .cpu_daddr_i       (mem_dcache_daddr),
