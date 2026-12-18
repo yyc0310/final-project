@@ -46,6 +46,9 @@ localparam PTR_W = $clog2(DEPTH + 1);
 
 reg [31:0] stack [0:DEPTH-1];
 reg [PTR_W-1:0] sp; // number of entries currently on the stack
+reg push_pending;
+reg [PTR_W-1:0] push_index;
+reg [31:0] push_pc;
 
 wire is_jal      = (id_inst & `INST_JAL_MASK)  == `INST_JAL;
 wire is_jalr     = (id_inst & `INST_JALR_MASK) == `INST_JALR;
@@ -56,25 +59,33 @@ wire is_call   = id_valid & (is_jal | is_jalr) & rd_is_link;
 wire is_return = id_valid & is_jalr & rs1_is_link & ~rd_is_link;
 
 wire fire = en & ~clear;
+wire push = fire & is_call & (sp != DEPTH[PTR_W-1:0]);
+wire pop = fire & is_return & (sp != {PTR_W{1'b0}});
 
 assign predict_valid_o = fire & is_return & (sp != {PTR_W{1'b0}});
-assign predict_pc_o    = stack[sp - 1'b1];
+// Forward a pending push for a return immediately after a call.
+assign predict_pc_o = push_pending ? push_pc : stack[sp - 1'b1];
+
+// The EX redirect gates the one-bit push register. The registered push
+// controls the stack write on the next edge, with data and index captured
+// on the original admission edge.
+always @(posedge clk) begin
+    push_index <= sp;
+    push_pc <= id_pc_p4;
+    if (rst_n && push_pending) begin
+        stack[push_index] <= push_pc;
+    end
+end
 
 always @(posedge clk or negedge rst_n) begin
     if (~rst_n) begin
         sp <= {PTR_W{1'b0}};
-    end else if (fire) begin
-        if (is_call) begin
-            // Silently saturate on overflow (deeper call nesting than
-            // DEPTH): the newest call's return address is simply not
-            // tracked, so its eventual return falls back to the normal
-            // EX-verified flush -- a missed prediction opportunity, not a
-            // correctness risk.
-            if (sp != DEPTH[PTR_W-1:0]) begin
-                stack[sp] <= id_pc_p4;
-                sp <= sp + 1'b1;
-            end
-        end else if (is_return & (sp != {PTR_W{1'b0}})) begin
+        push_pending <= 1'b0;
+    end else begin
+        push_pending <= push;
+        if (push) begin
+            sp <= sp + 1'b1;
+        end else if (pop) begin
             sp <= sp - 1'b1;
         end
     end
