@@ -1,0 +1,18 @@
+
+#ifndef BERT_A5_QK_STATS_H_
+#define BERT_A5_QK_STATS_H_
+#ifndef BERT_ATTENTION_QK_SKIP
+#define BERT_ATTENTION_QK_SKIP 0
+#endif
+namespace bert_qk {
+struct Stats {
+  unsigned matched = 0;
+  unsigned filled = 0;
+  unsigned skipped = 0;
+};
+inline Stats& Counters() {
+  static Stats s;
+  return s;
+}
+}  // namespace bert_qk
+#endif
