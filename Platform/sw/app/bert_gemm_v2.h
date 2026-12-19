@@ -72,6 +72,7 @@ struct Stats {
   uint32_t legacy = 0, reference = 0;
   uint32_t by_operator[3]{};
   uint32_t shapes[7]{};
+  uint32_t skipped_b_lines = 0, skipped_bias_lines = 0;
   uint32_t reasons[unsigned(Reason::kCount)]{};
 };
 #ifndef BERT_GEMM_V2_DIAGNOSTICS
@@ -136,11 +137,57 @@ inline bool Contains(const Memory& memory, const Range& r) {
 inline bool Overlap(const Range& a, const Range& b) {
   return a.begin < b.end && b.begin < a.end;
 }
+// Only the linked, preloaded model is eligible. The loader must initialize
+// DDR before CPU execution and nobody may write the model during its lifetime.
+// These optional ELF aliases keep model-free firmware independent of the
+// generated model_data.h. Native builds default to the original clean policy.
+#ifndef BERT_GEMM_V2_SKIP_MODEL_CLEAN
+#if defined(__riscv)
+#define BERT_GEMM_V2_SKIP_MODEL_CLEAN 1
+#else
+#define BERT_GEMM_V2_SKIP_MODEL_CLEAN 0
+#endif
+#endif
+#if BERT_GEMM_V2_SKIP_MODEL_CLEAN
+extern const uint8_t model_bytes[] asm("g_model") __attribute__((weak));
+extern const int model_length asm("g_model_len") __attribute__((weak));
+extern const uint8_t ro_start[] asm("_srodata") __attribute__((weak));
+extern const uint8_t ro_end[] asm("_erodata") __attribute__((weak));
+#endif
+inline Range EmbeddedModel() {
+  Range model;
+#if BERT_GEMM_V2_SKIP_MODEL_CLEAN
+  const uintptr_t lo = reinterpret_cast<uintptr_t>(ro_start);
+  const uintptr_t hi = reinterpret_cast<uintptr_t>(ro_end);
+  const uintptr_t data = reinterpret_cast<uintptr_t>(model_bytes);
+  const uintptr_t len = reinterpret_cast<uintptr_t>(&model_length);
+  if (!lo || hi <= lo || data < lo || data >= hi || len < lo ||
+      len >= hi || hi - len < sizeof(int) || len % alignof(int)) return model;
+  const int size = model_length;
+  if (size <= 0 || uintptr_t(size) > hi - data) return model;
+  model.begin = data;
+  model.end = data + uintptr_t(size);
+#endif
+  return model;
+}
 inline void Maintain(const Range& r, bool invalidate) {
   for (uintptr_t line = r.begin; line < r.end; line += 32) {
     if (invalidate) cbo_invalidate(reinterpret_cast<const void*>(line));
     else cbo_clean(reinterpret_cast<const void*>(line));
   }
+}
+inline void CleanUnlessModel(const Range& model, const Range& lines,
+                             uint32_t& skipped) {
+  // Include both edge lines. Validate() already checked the full envelope.
+  if (!model.begin || lines.begin < model.begin || lines.end > model.end) {
+    Maintain(lines, false);
+    return;
+  }
+#if BERT_GEMM_V2_DIAGNOSTICS
+  skipped += uint32_t((lines.end - lines.begin) / 32);
+#else
+  (void)skipped;
+#endif
 }
 struct Plan { Range a, b, bias, c, c_write, clean_a, clean_b, clean_bias; };
 inline Reason Validate(const Job& j, Plan& p) {
@@ -252,8 +299,12 @@ inline Result Execute(Job& j) {
   }
   Count(stats.eligible); Count(stats.attempted);
   // Preserve dirty destination edges/gaps before DMA. No clean after RUN.
-  detail::Maintain(p.clean_a, false); detail::Maintain(p.clean_b, false);
-  if (j.has_bias) detail::Maintain(p.clean_bias, false);
+  detail::Maintain(p.clean_a, false);
+  const detail::Range model = j.op == Operator::kFC
+      ? detail::EmbeddedModel() : detail::Range();
+  detail::CleanUnlessModel(model, p.clean_b, stats.skipped_b_lines);
+  if (j.has_bias)
+    detail::CleanUnlessModel(model, p.clean_bias, stats.skipped_bias_lines);
   detail::Maintain(p.c, false);
   const auto check = [&](cfu_v2::Status status, unsigned command) {
     if (status == cfu_v2::kOk) return true;

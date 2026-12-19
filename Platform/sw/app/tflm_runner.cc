@@ -1,4 +1,5 @@
 #include "tflm_runner.h"
+#include "bert_a5_qk_stats.h"
 
 #include <stdint.h>
 #include <stdio.h>
@@ -145,6 +146,7 @@ void RunInference(bool one_sample, bool profile = false) {
            bert_accel::RowWritebackMode() ? "row" : "group");
 #endif
     bert_accel::WritebackCounters() = {};
+    bert_qk::Counters() = {};
     bert_accel::elemwise::Counters() = {};
 #if BERT_GEMM_V2_DIAGNOSTICS
     bert_accel::gemm_v2::Counters() = {};
@@ -166,6 +168,18 @@ void RunInference(bool one_sample, bool profile = false) {
     printf("Output bytes: %u\n", (unsigned)output->bytes);
         
     model_io_verify_output(output, sample_index);
+    const auto& qk_stats = bert_qk::Counters();
+    printf("A5 QK: enabled=%u matched=%u filled=%u skipped=%u\n",
+           (unsigned)BERT_ATTENTION_QK_SKIP, qk_stats.matched,
+           qk_stats.filled, qk_stats.skipped);
+    if (output->type == kTfLiteFloat32 && output->bytes == 8 && output->data.raw) {
+      uint32_t bits[2];
+      memcpy(bits, output->data.raw, sizeof(bits));
+      printf("A5 output bits: %08x %08x\n", (unsigned)bits[0], (unsigned)bits[1]);
+    } else {
+      printf("A5 unexpected output format\n");
+    }
+
     const auto writeback = bert_accel::WritebackCounters();
     printf("NPU writeback matrices: %u complete, %u fallback\n",
            writeback.completed, writeback.failed);
@@ -175,6 +189,10 @@ void RunInference(bool one_sample, bool profile = false) {
            routes.eligible, routes.attempted, routes.successful,
            routes.by_operator[1], routes.by_operator[2], routes.commands30,
            routes.configuration_failed, routes.run_failed, routes.legacy, routes.reference);
+    printf("V2 CBO: enabled=%u skipped_B_lines=%u skipped_bias_lines=%u\n",
+           (unsigned)BERT_GEMM_V2_SKIP_MODEL_CLEAN,
+           (unsigned)routes.skipped_b_lines,
+           (unsigned)routes.skipped_bias_lines);
     printf("V2 shape counts:");
     for (unsigned i = 0; i < 7; ++i) printf(" %u", routes.shapes[i]);
     putchar('\n');
