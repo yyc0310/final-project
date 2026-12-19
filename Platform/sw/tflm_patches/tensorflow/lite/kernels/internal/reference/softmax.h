@@ -90,6 +90,48 @@ inline void Softmax(const SoftmaxParams& params,
   const int depth =
       MatchingDim(input_shape, trailing_dim, output_shape, trailing_dim);
 
+  // With a zero cutoff, only values equal to the row maximum contribute.
+  // Compute the reference output for each possible tie count once per tensor.
+  if (sizeof(InputT) == 1 && sizeof(OutputT) == 1 && diff_min == 0 &&
+      outer_size >= depth && depth > 0 && depth <= 256) {
+    const int32_t output_min = std::numeric_limits<OutputT>::min();
+    const int32_t output_max = std::numeric_limits<OutputT>::max();
+    const FixedPoint0 exp_zero = exp_on_negative_values(FixedPointScaledDiff::Zero());
+    const int32_t accum_unit =
+        gemmlowp::Rescale<kAccumulationIntegerBits>(exp_zero).raw();
+    OutputT maxima_output[256];
+    for (int count = 1; count <= depth; ++count) {
+      int num_bits_over_unit;
+      const FixedPoint0 scale = FixedPoint0::FromRaw(GetReciprocal(
+          count * accum_unit, kAccumulationIntegerBits, &num_bits_over_unit));
+      const int32_t quantized = gemmlowp::RoundingDivideByPOT(
+          (scale * exp_zero).raw(), num_bits_over_unit + 31 - 8);
+      maxima_output[count - 1] = static_cast<OutputT>(
+          std::min(output_max, quantized + output_min));
+    }
+
+    for (int i = 0; i < outer_size; ++i) {
+      const InputT* row = input_data + i * depth;
+      OutputT* output = output_data + i * depth;
+      InputT maximum = row[0];
+      int count = 1;
+      for (int c = 1; c < depth; ++c) {
+        if (row[c] > maximum) {
+          maximum = row[c];
+          count = 1;
+        } else {
+          count += row[c] == maximum;
+        }
+      }
+
+      const OutputT maximum_output = maxima_output[count - 1];
+      for (int c = 0; c < depth; ++c) {
+        output[c] = row[c] == maximum ? maximum_output : output_min;
+      }
+    }
+    return;
+  }
+
   // Eight-bit inputs have at most 256 distinct differences from the row
   // maximum. Reuse the fixed-point exponentials across rows and keep the
   // original rounding for both the sum and each output.

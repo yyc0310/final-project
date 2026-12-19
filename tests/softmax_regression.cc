@@ -1,3 +1,4 @@
+#include <algorithm>
 #include <cassert>
 #include <cstdio>
 #include <limits>
@@ -93,6 +94,32 @@ void CheckAttentionRows() {
   }
 }
 
+template <class Input, class Output>
+void CheckZeroCutoff(int rows, int depth) {
+  const auto params = MakeParams(39.3);
+  assert(params.diff_min == 0);
+  const int32_t dims[] = {rows, depth};
+  const tflite::RuntimeShape shape(2, dims);
+  std::vector<Input> input(rows * depth, std::numeric_limits<Input>::min());
+  std::vector<Output> expected(input.size());
+  std::vector<Output> actual(input.size());
+  for (int row = 0; row < rows; ++row) {
+    const int count = row % depth + 1;
+    for (int c = 0; c < count; ++c) {
+      input[row * depth + (c + row) % depth] = std::numeric_limits<Input>::max();
+    }
+    // Exercise a late maximum and an all-minimum row.
+    if (count == 1 && depth > 1) {
+      input[row * depth + (row + 1) % depth] = std::numeric_limits<Input>::max();
+      input[row * depth + row % depth] = std::numeric_limits<Input>::max() - 1;
+    } else if (count == depth && row % 2 == 0) {
+      std::fill_n(input.begin() + row * depth, depth,
+                  std::numeric_limits<Input>::min());
+    }
+  }
+  CheckAgainstReference(params, shape, input, expected, actual);
+}
+
 }  // namespace
 
 int main() {
@@ -106,5 +133,11 @@ int main() {
     }
   }
   CheckAttentionRows();
-  std::puts("All 366 Softmax comparisons matched element for element.");
+  for (int depth : {1, 31, 125, 256, 257}) {
+    CheckZeroCutoff<int8_t, int8_t>(depth, depth);
+    CheckZeroCutoff<uint8_t, uint8_t>(depth, depth);
+  }
+  CheckZeroCutoff<int8_t, int8_t>(124, 125);
+  CheckZeroCutoff<int8_t, int16_t>(125, 125);
+  std::puts("All 378 Softmax comparisons matched element for element.");
 }
