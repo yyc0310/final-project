@@ -16,6 +16,7 @@ limitations under the License.
 #define TENSORFLOW_LITE_KERNELS_INTERNAL_REFERENCE_SOFTMAX_H_
 
 #include <algorithm>
+#include <cstdint>
 #include <limits>
 
 #include "fixedpoint/fixedpoint.h"
@@ -89,6 +90,80 @@ inline void Softmax(const SoftmaxParams& params,
       MatchingFlatSizeSkipDim(input_shape, trailing_dim, output_shape);
   const int depth =
       MatchingDim(input_shape, trailing_dim, output_shape, trailing_dim);
+
+  // With a zero cutoff, only values equal to the row maximum contribute.
+  // Compute the reference output for each possible tie count once per tensor.
+  if (sizeof(InputT) == 1 && sizeof(OutputT) == 1 && diff_min == 0 &&
+      outer_size >= depth && depth > 0 && depth <= 256) {
+    const int32_t output_min = std::numeric_limits<OutputT>::min();
+    const int32_t output_max = std::numeric_limits<OutputT>::max();
+    const FixedPoint0 exp_zero = exp_on_negative_values(FixedPointScaledDiff::Zero());
+    const int32_t accum_unit =
+        gemmlowp::Rescale<kAccumulationIntegerBits>(exp_zero).raw();
+    OutputT maxima_output[256];
+    for (int count = 1; count <= depth; ++count) {
+      int num_bits_over_unit;
+      const FixedPoint0 scale = FixedPoint0::FromRaw(GetReciprocal(
+          count * accum_unit, kAccumulationIntegerBits, &num_bits_over_unit));
+      const int32_t quantized = gemmlowp::RoundingDivideByPOT(
+          (scale * exp_zero).raw(), num_bits_over_unit + 31 - 8);
+      maxima_output[count - 1] = static_cast<OutputT>(
+          std::min(output_max, quantized + output_min));
+    }
+
+    for (int i = 0; i < outer_size; ++i) {
+      const InputT* row = input_data + i * depth;
+      OutputT* output = output_data + i * depth;
+      InputT maximum = row[0];
+      int count = 1;
+      for (int c = 1; c < depth; ++c) {
+        if (row[c] > maximum) {
+          maximum = row[c];
+          count = 1;
+        } else {
+          count += row[c] == maximum;
+        }
+      }
+
+      const OutputT maximum_output = maxima_output[count - 1];
+      int c = 0;
+#if defined(__GNUC__)
+      // Aligned buffers let RV32 compare and emit four bytes per iteration.
+      const uintptr_t row_address = reinterpret_cast<uintptr_t>(row);
+      const uintptr_t output_address = reinterpret_cast<uintptr_t>(output);
+      if ((row_address & 3) == (output_address & 3)) {
+        for (; c < depth && ((row_address + c) & 3) != 0; ++c) {
+          output[c] = row[c] == maximum ? maximum_output : output_min;
+        }
+
+        constexpr uint32_t kByteOnes = 0x01010101u;
+        constexpr uint32_t kLowBits = 0x7f7f7f7fu;
+        constexpr uint32_t kHighBits = 0x80808080u;
+        const uint32_t maxima = static_cast<uint8_t>(maximum) * kByteOnes;
+        const uint32_t minimums = static_cast<uint8_t>(output_min) * kByteOnes;
+        const uint32_t output_delta = static_cast<uint8_t>(maximum_output) ^
+                                      static_cast<uint8_t>(output_min);
+        for (; c + 4 <= depth; c += 4) {
+          uint32_t input_word;
+          __builtin_memcpy(&input_word, __builtin_assume_aligned(row + c, 4),
+                           sizeof(input_word));
+          const uint32_t different = input_word ^ maxima;
+          // Each addition stays within its byte. Only zero bytes produce
+          // a clear high bit in both the sum and the original difference.
+          const uint32_t equal =
+              (~(((different & kLowBits) + kLowBits) | different) & kHighBits) >> 7;
+          const uint32_t output_word = minimums ^ (equal * output_delta);
+          __builtin_memcpy(__builtin_assume_aligned(output + c, 4),
+                           &output_word, sizeof(output_word));
+        }
+      }
+#endif
+      for (; c < depth; ++c) {
+        output[c] = row[c] == maximum ? maximum_output : output_min;
+      }
+    }
+    return;
+  }
 
   // Eight-bit inputs have at most 256 distinct differences from the row
   // maximum. Reuse the fixed-point exponentials across rows and keep the

@@ -1,3 +1,4 @@
+#include <algorithm>
 #include <cassert>
 #include <cstdio>
 #include <limits>
@@ -93,6 +94,65 @@ void CheckAttentionRows() {
   }
 }
 
+template <class Input, class Output>
+void CheckZeroCutoff(int rows, int depth) {
+  const auto params = MakeParams(39.3);
+  assert(params.diff_min == 0);
+  const int32_t dims[] = {rows, depth};
+  const tflite::RuntimeShape shape(2, dims);
+  std::vector<Input> input(rows * depth, std::numeric_limits<Input>::min());
+  std::vector<Output> expected(input.size());
+  std::vector<Output> actual(input.size());
+  for (int row = 0; row < rows; ++row) {
+    const int count = row % depth + 1;
+    for (int c = 0; c < count; ++c) {
+      input[row * depth + (c + row) % depth] = std::numeric_limits<Input>::max();
+    }
+    // Exercise a late maximum and an all-minimum row.
+    if (count == 1 && depth > 1) {
+      input[row * depth + (row + 1) % depth] = std::numeric_limits<Input>::max();
+      input[row * depth + row % depth] = std::numeric_limits<Input>::max() - 1;
+    } else if (count == depth && row % 2 == 0) {
+      std::fill_n(input.begin() + row * depth, depth,
+                  std::numeric_limits<Input>::min());
+    }
+  }
+  CheckAgainstReference(params, shape, input, expected, actual);
+}
+
+void CheckPackedZeroCutoff() {
+  constexpr int kDepth = 125;
+  constexpr int kRows = 128;
+  const auto params = MakeParams(39.3);
+  const int32_t dims[] = {kRows, kDepth};
+  const tflite::RuntimeShape shape(2, dims);
+  std::vector<int8_t> input(kRows * kDepth + 4);
+  std::vector<int8_t> expected(input.size());
+  std::vector<int8_t> actual(input.size());
+  for (int in_offset = 0; in_offset < 4; ++in_offset) {
+    for (int row = 0; row < kRows; ++row) {
+      const int maximum = 127 - 2 * row;
+      for (int c = 0; c < kDepth; ++c) {
+        input[in_offset + row * kDepth + c] =
+            c % 3 == 0 ? maximum : maximum - c % (maximum + 129);
+      }
+    }
+    tflite::baseline_ops::Softmax(params, shape, input.data() + in_offset,
+                                 shape, expected.data());
+    for (int out_offset = 0; out_offset < 4; ++out_offset) {
+      std::fill(actual.begin(), actual.end(), -42);
+      tflite::reference_ops::Softmax(params, shape, input.data() + in_offset,
+                                    shape, actual.data() + out_offset);
+      assert(std::equal(expected.begin(), expected.begin() + kRows * kDepth,
+                        actual.begin() + out_offset));
+      assert(std::all_of(actual.begin(), actual.begin() + out_offset,
+                         [](int8_t value) { return value == -42; }));
+      assert(std::all_of(actual.begin() + out_offset + kRows * kDepth, actual.end(),
+                         [](int8_t value) { return value == -42; }));
+    }
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -106,5 +166,12 @@ int main() {
     }
   }
   CheckAttentionRows();
-  std::puts("All 366 Softmax comparisons matched element for element.");
+  for (int depth : {1, 31, 125, 256, 257}) {
+    CheckZeroCutoff<int8_t, int8_t>(depth, depth);
+    CheckZeroCutoff<uint8_t, uint8_t>(depth, depth);
+  }
+  CheckZeroCutoff<int8_t, int8_t>(124, 125);
+  CheckZeroCutoff<int8_t, int16_t>(125, 125);
+  CheckPackedZeroCutoff();
+  std::puts("All 394 Softmax comparisons matched element for element.");
 }
