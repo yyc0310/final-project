@@ -1,7 +1,8 @@
 # Final Project — BERT-Medium Accelerator
 
 This implementation uses the course's INT8 BERT-Medium model, sequence length
-125, five public fixtures, and the template's 65 MHz platform configuration.
+125, five public fixtures, and a 90 MHz platform configuration (configurable in
+5 MHz increments in `Platform/sw/app/platform_config.h`).
 
 ## Build and run
 
@@ -811,6 +812,53 @@ single-adder subtraction in `ALU.v`) and zero edits to M3's `add.h`/`reduce.h`/
 | --- | ---: | --- |
 | Bitstream (`Platform/build/out.bit`) | 3,825,888 | `9e6aca1c86461d02b7aebf05c0635036460b40d474e74d957d919ac0b566fce2` |
 | BERT firmware (`sw/main.bin`) | 42,667,940 | `5a31677c58a080b4a8000e99413fb7a03593ae93fda7b13bc51a039de0eeef52` |
+
+### 128 KiB A-Buffer (K=2048) and 90 MHz timing closure board validation
+
+Commits `7366895` and `f86aab9` (branch `feat/k2048-abuf-90mhz`, based on
+`be88625`) double the `npu_core_2d` A-Buffer from 64 KiB (`16` RAMB36) to
+128 KiB (`32` RAMB36) and close CPU/NPU setup timing at **90.000 MHz**
+(`PLATFORM_CLOCK_HZ = 90000000u`). Raising `K = 2048` `max_m_block` from `32` to
+`64` cuts B-matrix reloads from `4×` to `2×` so MAC execution hides B-DMA
+transfers, while the 90 MHz CPU/NPU timing fixes build on the pipelined RAS
+(`0676fe6`) with zero CPU cycle regression (`cpu_core_test`: `2,546,999`
+cycles, `checksum=0xffe4d630`) and zero edits to `build_SoC.tcl`, `.xdc`,
+`MMIO.bd`, `CSR.v`, or external module ports. See the
+[Member 1 handoff](docs/MEMBER1_HANDOFF.md) for architecture details,
+16/16 Verilator/host regressions, and full build provenance.
+
+- **Vivado 2024.1 post-route @ 90.000 MHz**: `WNS = +0.070 ns`,
+  `WHS = +0.009 ns` (`clk_out2` hold `+0.088 ns`), `WPWS = +0.206 ns` (`0`
+  failing endpoints, `0` errors, `0` critical warnings); Top SoC `38,469` LUTs
+  (`60.68%`), `34,414` FFs (`27.14%`), `102/135` BRAM tiles (`75.56%`: `75`
+  RAMB36 + `54` RAMB18), `156/240` DSP48E1s (`65.00%`; `152` in `NPU`).
+- **G2/G3 board regression**: Passed 15 GEMM jobs (`MEMBER2 G2 PASS jobs=15`)
+  and 13 coherence jobs (`MEMBER2 G3 PASS total_jobs=28`,
+  `MEMBER2 BOARD REGRESSION PASS`) with zero mismatches or fallbacks. On
+  `125×512×2048` (`dense_bias`), NPU DMA dropped from `1,697,813` to `892,465`
+  cycles and core cycles from `1,715,420` to `1,224,426` (`overlap=803,046`).
+- **BERT-Medium 5-case validation (`t`)**: Passed 5/5 golden checks with
+  `890/890` CFU v2 GEMM jobs (`FC=50`, `BMM=128` per case) and `162/162`
+  elementwise SIMD ops per case (`ADD=67`, `MUL=60`, `SUB=18`, `SQDIFF=17`),
+  zero fallbacks. Case 0 `FULLY_CONNECTED` dropped from `50.68M` to `47.03M`
+  cycles (`-3.65M`).
+
+| Public case | 80 MHz main (`0676fe6`) | 90 MHz + 128 KiB A-Buffer (`f86aab9`) | Time at 90 MHz |
+| --- | ---: | ---: | ---: |
+| 0 | 256,839,281 | 256,419,138 | 2,849 ms |
+| 1 | 256,756,676 | 256,364,543 | 2,848 ms |
+| 2 | 256,843,813 | 256,434,453 | 2,849 ms |
+| 3 | 256,903,584 | 256,498,802 | 2,849 ms |
+| 4 | 257,065,696 | 256,677,574 | 2,851 ms |
+| **Total** | **1,284,409,050 (`16.055 s`)** | **1,282,394,510 (`14.249 s`)** | **-11.25% time (`1.127×`)** |
+
+*(Relative to the 65 MHz pre-merge baseline at `20,676,514,057 cycles / 318.100 s`, end-to-end cycles drop by **93.80%** and elapsed time drops by **95.52%** (`22.32×` speedup).)*
+
+| Board-test artifact (`f86aab9`) | Size (bytes) | SHA-256 |
+| --- | ---: | --- |
+| Bitstream (`Platform/build/out.bit`) | 3,825,888 | `5832c7d7880d582e14467b3e263b7c4280a55a7185018253a1485d8386024bfc` |
+| G2/G3 firmware (`board-90mhz/main.bin`) | 116,308 | `8a782b5ac82b6f935eb3d23194a0aa4e1f8e5a6ca231c697cb6848c9a2cd21e1` |
+| BERT firmware (`sw/main.bin`) | 42,669,960 | `52e0579fbc954d0a31ec01bf8b006890e7c669f17441fc6de542d76af0f2186a` |
 
 ### Final Integration
 

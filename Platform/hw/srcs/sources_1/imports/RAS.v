@@ -31,6 +31,7 @@ module RAS #(
     input  wire        rst_n,
     input  wire        en,
     input  wire        clear,
+    input  wire        stall_clear,
 
     input  wire        id_valid,
     input  wire [31:0] id_inst,
@@ -39,6 +40,7 @@ module RAS #(
     input  wire [31:0] id_pc_p4,
 
     output wire        predict_valid_o,
+    output wire        predict_valid_raw_o,
     output wire [31:0] predict_pc_o
 );
 
@@ -58,13 +60,15 @@ wire rs1_is_link = (id_rs1 == 5'd1) | (id_rs1 == 5'd5);
 wire is_call   = id_valid & (is_jal | is_jalr) & rd_is_link;
 wire is_return = id_valid & is_jalr & rs1_is_link & ~rd_is_link;
 
+wire fire_no_redir = en & ~stall_clear;
 wire fire = en & ~clear;
 wire push = fire & is_call & (sp != DEPTH[PTR_W-1:0]);
-wire pop = fire & is_return & (sp != {PTR_W{1'b0}});
+wire pop  = fire & is_return & (sp != {PTR_W{1'b0}});
 
-assign predict_valid_o = fire & is_return & (sp != {PTR_W{1'b0}});
+assign predict_valid_raw_o = fire_no_redir & is_return & (sp != {PTR_W{1'b0}});
+assign predict_valid_o     = fire & is_return & (sp != {PTR_W{1'b0}});
 // Forward a pending push for a return immediately after a call.
-assign predict_pc_o = push_pending ? push_pc : stack[sp - 1'b1];
+assign predict_pc_o        = push_pending ? push_pc : stack[sp - 1'b1];
 
 // The EX redirect gates the one-bit push register. The registered push
 // controls the stack write on the next edge, with data and index captured

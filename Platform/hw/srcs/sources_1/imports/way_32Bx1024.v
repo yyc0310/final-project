@@ -93,16 +93,23 @@ module way_32Bx1024 (
     genvar j;
     generate
         for (j = 0; j < 8; j = j + 1) begin : ram_bank
-            SDPBRAMD #(
-                .ADDR_WIDTH(10)
-            ) b (
-                .clk(clk),
-                .we(wea[j]),
-                .waddr(index),
-                .din(data_i[j]),
-                .raddr(index),
-                .dout(word_o[j])
-            );
+            // Pure synchronous byte-WE BRAM without read-during-write bypass mux:
+            // dcache_pro never reads in IDLE on the same edge it writes in TAG_CHK/RECOMP/RMEND.
+            (* ram_style = "block" *) reg [31:0] ram [0:1023];
+            reg [31:0] ram_dout;
+            integer k_init;
+            initial begin
+                for (k_init = 0; k_init < 1024; k_init = k_init + 1)
+                    ram[k_init] = 32'd0;
+            end
+            always @(posedge clk) begin
+                if (wea[j][0]) ram[index][7:0]   <= data_i[j][7:0];
+                if (wea[j][1]) ram[index][15:8]  <= data_i[j][15:8];
+                if (wea[j][2]) ram[index][23:16] <= data_i[j][23:16];
+                if (wea[j][3]) ram[index][31:24] <= data_i[j][31:24];
+                ram_dout <= ram[index];
+            end
+            assign word_o[j] = ram_dout;
         end
     endgenerate
 

@@ -275,24 +275,26 @@ wire mem_fast_sign = reg_mem_ctrl_i[3] & (reg_mem_ctrl_i[1:0] != 2'b11) & reg_me
 wire mem_fast_lb   = (reg_mem_ctrl_i[2:0] == 3'b001) & reg_mem_rd_i;                    // mirrors lsu.v's lb_inst
 wire mem_fast_lh   = (reg_mem_ctrl_i[2:0] == 3'b010) & reg_mem_rd_i;                    // mirrors lsu.v's lh_inst
 
-reg [31:0] mem_fast_value_r;
-always @(*) begin
-    case (reg_mem_mask_i)
-        4'b0001: mem_fast_value_r = {24'b0, dcache_resp_data_i[ 7: 0]};
-        4'b0010: mem_fast_value_r = {24'b0, dcache_resp_data_i[15: 8]};
-        4'b0100: mem_fast_value_r = {24'b0, dcache_resp_data_i[23:16]};
-        4'b1000: mem_fast_value_r = {24'b0, dcache_resp_data_i[31:24]};
-        4'b0011: mem_fast_value_r = {16'b0, dcache_resp_data_i[15: 0]};
-        4'b0110: mem_fast_value_r = {16'b0, dcache_resp_data_i[23: 8]};
-        4'b1100: mem_fast_value_r = {16'b0, dcache_resp_data_i[31:16]};
-        4'b1111: mem_fast_value_r = dcache_resp_data_i;
-        default: mem_fast_value_r = dcache_resp_data_i;
-    endcase
-    if (mem_fast_sign && mem_fast_lh && mem_fast_value_r[15])
-        mem_fast_value_r = {16'hFFFF, mem_fast_value_r[15:0]};
-    else if (mem_fast_sign && mem_fast_lb && mem_fast_value_r[7])
-        mem_fast_value_r = {24'hFFFFFF, mem_fast_value_r[7:0]};
-end
+// Parallel byte-lane extraction and sign extension for fast-path loads.
+wire [7:0] fast_b0 =
+    (reg_mem_mask_i == 4'b0010 || reg_mem_mask_i == 4'b0110) ? dcache_resp_data_i[15: 8] :
+    (reg_mem_mask_i == 4'b0100 || reg_mem_mask_i == 4'b1100) ? dcache_resp_data_i[23:16] :
+    (reg_mem_mask_i == 4'b1000)                              ? dcache_resp_data_i[31:24] :
+                                                               dcache_resp_data_i[ 7: 0];
+wire [7:0] fast_b1_raw =
+    (reg_mem_mask_i == 4'b0110) ? dcache_resp_data_i[23:16] :
+    (reg_mem_mask_i == 4'b1100) ? dcache_resp_data_i[31:24] :
+                                  dcache_resp_data_i[15: 8];
+wire        fast_is_word = (reg_mem_mask_i == 4'b1111);
+wire        fast_is_half = (reg_mem_mask_i == 4'b0011) || (reg_mem_mask_i == 4'b0110) || (reg_mem_mask_i == 4'b1100);
+wire        fast_sign_lb = mem_fast_sign & mem_fast_lb & fast_b0[7];
+wire        fast_sign_lh = mem_fast_sign & mem_fast_lh & fast_b1_raw[7];
+wire        fast_keep_b1 = fast_is_word | fast_is_half;
+wire        fast_fill_b1 = fast_sign_lb;
+wire        fast_fill_hi = fast_sign_lb | fast_sign_lh;
+wire [7:0]  fast_b1      = fast_keep_b1 ? fast_b1_raw : {8{fast_fill_b1}};
+wire [15:0] fast_hi      = fast_is_word ? dcache_resp_data_i[31:16] : {16{fast_fill_hi}};
+wire [31:0] mem_fast_value_r = {fast_hi, fast_b1, fast_b0};
 
 // ---- merged completion: single source of truth for Backend_top.v ----
 assign mem_writeback_valid_o = mem_fast_active ? dcache_resp_valid_i :

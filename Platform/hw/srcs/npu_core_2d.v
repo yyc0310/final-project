@@ -1,7 +1,7 @@
 `timescale 1ns / 1ps
 
 // M1 2D GEMM Compute Core:
-// - 64 KiB 8-bank A-Buffer (16 RAMB36)
+// - 128 KiB 8-bank A-Buffer (32 RAMB36)
 // - 16 KiB Ping-Pong 16-bank B-Buffer (8 RAMB36)
 // - 8 KiB Bias BRAM (2 RAMB36)
 // - 16 KiB Ping-Pong 4-bank C_acc_buf (4 RAMB36)
@@ -85,21 +85,18 @@ module npu_core_2d (
     reg [4:0] max_row_groups; // 16, 8, 4, 2, 1
     reg [2:0] mblock_shift;   // 7,  6, 5, 4, 3 -> M_block = 1 << mblock_shift
     always @* begin
-        if (row_words <= 12'd128) begin
-            max_row_groups = 5'd16;
+        if (row_words <= 12'd256) begin
+            max_row_groups = 5'd16; // up to 128 rows (K <= 1024; capped by C_acc_buf)
             mblock_shift   = 3'd7;
-        end else if (row_words <= 12'd256) begin
-            max_row_groups = 5'd8;
-            mblock_shift   = 3'd6;
         end else if (row_words <= 12'd512) begin
-            max_row_groups = 5'd4;
-            mblock_shift   = 3'd5;
+            max_row_groups = 5'd8;  // up to 64 rows (K <= 2048)
+            mblock_shift   = 3'd6;
         end else if (row_words <= 12'd1024) begin
-            max_row_groups = 5'd2;
-            mblock_shift   = 3'd4;
+            max_row_groups = 5'd4;  // up to 32 rows (K <= 4096)
+            mblock_shift   = 3'd5;
         end else begin
-            max_row_groups = 5'd1;
-            mblock_shift   = 3'd3;
+            max_row_groups = 5'd2;  // up to 16 rows (K <= 8192)
+            mblock_shift   = 3'd4;
         end
     end
 
@@ -197,7 +194,7 @@ module npu_core_2d (
     reg [15:0] dma_xfer_bytes;
     reg [31:0] dma_addr_stride;
     reg        dma_b_buf;
-    reg [10:0] dma_a_rg_base;
+    reg [11:0] dma_a_rg_base;
     reg        dma_done;
     reg        dma_error;
 
@@ -251,7 +248,7 @@ module npu_core_2d (
     reg [7:0]  mac_cmd_rows;
     reg [4:0]  mac_cmd_cols;
     reg [9:0]  mac_cmd_k_len;
-    reg [10:0] mac_cmd_k_word_base;
+    reg [11:0] mac_cmd_k_word_base;
 
     reg [2:0]  mac_state;
     reg        mac_b_buf;
@@ -262,7 +259,7 @@ module npu_core_2d (
     reg [4:0]  mac_cols;
     reg [9:0]  mac_k_len;
     reg [4:0]  mac_rg;
-    reg [10:0] mac_a_rg_base;
+    reg [11:0] mac_a_rg_base;
     reg [9:0]  mac_k;
     reg        mac_vld_d1;
     reg        mac_clr_d1;
@@ -279,7 +276,7 @@ module npu_core_2d (
     wire       mac_busy = (mac_state != MAC_IDLE) || mac_cmd_start;
     wire       mac_arr_busy;
     wire       mac_issuing = (mac_state == MAC_EXEC) && (mac_k < mac_k_len);
-    wire [10:0] mac_a_rd_addr = mac_a_rg_base + {4'd0, mac_k[8:2]};
+    wire [11:0] mac_a_rd_addr = mac_a_rg_base + {5'd0, mac_k[8:2]};
     wire [7:0]  mac_b_rd_addr = {mac_b_buf, mac_k[8:2]};
 
     wire [7:0]  mac_rg_rows_rem = mac_rows - {mac_rg[3:0], 3'b000};
@@ -299,17 +296,17 @@ module npu_core_2d (
     // -------------------------------------------------------------------------
     // On-Chip BRAMs (A-Buffer, B-Buffer, Bias BRAM, Ping-Pong C_acc_buf)
     // -------------------------------------------------------------------------
-    // 1. A-Buffer: 8 banks x 2048 x 32-bit = 64 KiB (16 RAMB36)
+    // 1. A-Buffer: 8 banks x 4096 x 32-bit = 128 KiB (32 RAMB36)
     wire        a_wr_en   = axi_out_valid && (dma_job == JOB_A);
     wire [2:0]  a_wr_bank = dma_idx[2:0];
-    wire [10:0] a_wr_addr = dma_a_rg_base + axi_out_word_idx[10:0];
+    wire [11:0] a_wr_addr = dma_a_rg_base + axi_out_word_idx[11:0];
     reg  [31:0] a_rd_q [0:7];
     wire [63:0] a_bytes_vec;
 
     genvar ab;
     generate
         for (ab = 0; ab < 8; ab = ab + 1) begin : gen_a_bank
-            (* ram_style = "block" *) reg [31:0] a_mem [0:2047];
+            (* ram_style = "block" *) reg [31:0] a_mem [0:4095];
             always @(posedge clk) begin
                 if (a_wr_en && (a_wr_bank == ab[2:0]))
                     a_mem[a_wr_addr] <= axi_out_data;
@@ -508,7 +505,7 @@ module npu_core_2d (
             dma_xfer_bytes  <= 16'd0;
             dma_addr_stride <= 32'd0;
             dma_b_buf       <= 1'b0;
-            dma_a_rg_base   <= 11'd0;
+            dma_a_rg_base   <= 12'd0;
             dma_done        <= 1'b0;
             dma_error       <= 1'b0;
             axi_req_valid   <= 1'b0;
@@ -525,7 +522,7 @@ module npu_core_2d (
                     dma_xfer_bytes  <= dma_cmd_bytes;
                     dma_addr_stride <= dma_cmd_stride;
                     dma_b_buf       <= dma_cmd_b_buf;
-                    dma_a_rg_base   <= 11'd0;
+                    dma_a_rg_base   <= 12'd0;
                     dma_error       <= 1'b0;
                     dma_state       <= DMA_ISSUE;
                 end
@@ -548,7 +545,7 @@ module npu_core_2d (
                         dma_idx      <= dma_idx + 8'd1;
                         dma_cur_addr <= dma_cur_addr + dma_addr_stride;
                         if (dma_job == JOB_A && dma_idx[2:0] == 3'd7)
-                            dma_a_rg_base <= dma_a_rg_base + row_words[10:0];
+                            dma_a_rg_base <= dma_a_rg_base + row_words;
                         dma_state    <= DMA_ISSUE;
                     end
                 end
@@ -572,7 +569,7 @@ module npu_core_2d (
             mac_cols       <= 5'd0;
             mac_k_len      <= 10'd0;
             mac_rg         <= 5'd0;
-            mac_a_rg_base  <= 11'd0;
+            mac_a_rg_base  <= 12'd0;
             mac_k          <= 10'd0;
             mac_vld_d1     <= 1'b0;
             mac_clr_d1     <= 1'b0;
@@ -650,7 +647,7 @@ module npu_core_2d (
                             mac_state <= MAC_IDLE;
                         end else begin
                             mac_rg        <= mac_rg + 5'd1;
-                            mac_a_rg_base <= mac_a_rg_base + row_words[10:0];
+                            mac_a_rg_base <= mac_a_rg_base + row_words;
                             mac_k         <= 10'd0;
                             mac_state     <= MAC_EXEC;
                         end
@@ -773,7 +770,7 @@ module npu_core_2d (
             mac_cmd_rows        <= 8'd0;
             mac_cmd_cols        <= 5'd0;
             mac_cmd_k_len       <= 10'd0;
-            mac_cmd_k_word_base <= 11'd0;
+            mac_cmd_k_word_base <= 12'd0;
 
             wb_cmd_start        <= 1'b0;
             wb_cmd_c_buf        <= 1'b0;
@@ -918,7 +915,7 @@ module npu_core_2d (
                     mac_cmd_rows        <= m_block_rows;
                     mac_cmd_cols        <= cur_active_cols;
                     mac_cmd_k_len       <= cur_k_len;
-                    mac_cmd_k_word_base <= k_base[12:2];
+                    mac_cmd_k_word_base <= {1'b0, k_base[12:2]};
 
                     step_mac_done       <= 1'b0;
                     step_dma_done       <= !has_next_step;

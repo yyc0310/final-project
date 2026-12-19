@@ -1,9 +1,187 @@
 # Member 1 handoff
 
 This document cumulatively records Member 1's hardware/software integration
-milestones (`975ec35` 4-lane INT8 elementwise SIMD CFU & 80 MHz timing closure
+milestones (`7366895` / `f86aab9` 128 KiB A-Buffer & 90 MHz timing closure on top
+of `be88625`, `975ec35` 4-lane INT8 elementwise SIMD CFU & 80 MHz timing closure
 on top of `3a490d1`, and `e00fb19` 80 MHz timing closure & 128 KiB 4-way
 D-Cache on top of `4384257`).
+
+## Milestone 3: 128 KiB A-Buffer (K=2048) and 90 MHz timing closure (`7366895`, `f86aab9`)
+
+### Overview
+
+Building on `origin/main` (`be88625`, which includes `OP_ADD` SIMD acceleration
+and Member 3's pipelined RAS from `0676fe6`), this delivery doubles
+`npu_core_2d`'s A-Buffer from 64 KiB to 128 KiB so `K = 2048` FullyConnected
+layers cut B-matrix reloads from `4×` to `2×`, and optimizes the remaining
+CPU/D-Cache/NPU setup critical paths to close SoC timing cleanly at
+**90.000 MHz** without modifying protected platform files, M2/M3 files, or
+external module ports.
+
+- **Integration base**: `be88625` (`origin/main`, after PR #6 `OP_ADD` SIMD
+  and PR #7 `0676fe6` RAS write pipelining)
+- **Production commits (`feat/k2048-abuf-90mhz`)**:
+  - `7366895395cce1ab8db0a8a5d4e5c8dfd1bd5266`: `hw(npu): expand A-Buffer to 128 KiB to reduce K=2048 B reloads`
+  - `f86aab9cceeba430a948d12e769115a7eb2426f3`: `hw(cpu,npu): optimize critical timing paths and raise system clock to 90 MHz`
+- **Documentation-only follow-up**: Updates `docs/MEMBER1_HANDOFF.md` and
+  `README.md` with zero RTL, software, or test changes relative to `f86aab9`.
+- **Excluded raw artifacts**: Unmodified Vivado post-route reports and UART
+  captures are archived outside Git in `f86aab9_reports_and_logs.zip`.
+
+### 1. Hardware architecture summary
+
+#### A. 128 KiB A-Buffer for `K = 2048` (`7366895`)
+
+- `Platform/hw/srcs/npu_core_2d.v`: Expands the A-Buffer from 64 KiB
+  (`8×2048×32b`, `16` RAMB36) to 128 KiB (`8×4096×32b`, `32` RAMB36), raising
+  `K = 2048` `max_m_block` from `32` to `64` and halving B-matrix reloads from
+  `4×` to `2×` so MAC execution hides B-DMA transfers.
+- `tests/npu_core_2d_test.cc`, `tests/npu_matmul_test.cc`: Add `M = 1`
+  dynamic-skip shape regressions (`1×2048×512`, `1×512×2048`, `1×64×125`).
+
+#### B. CPU & NPU 90 MHz timing closure (`f86aab9`)
+
+- **Control, redirect & branch decoupling**: `PipelineCtrl.v` drops
+  `~redirect_flush` from `req_inst_o`; `ID_Reg.v` drops synchronous clear on
+  pure payload registers (`reg_pc`, `reg_pc4`); `BranchUnit.v` compacts
+  combinational branch resolution into a single 6-input LUT; `Backend_top.v`
+  and `RAS.v` build on `0676fe6`'s pipelined RAS with `stall_clear` /
+  `predict_valid_raw_o` decoupling and a trimmed pending buffer.
+- **Datapath & memory stage**: `ALU_barrel_shifter.v` streamlines shift stages;
+  `SRTDivider.v` isolates divider setup critical paths; `Exec.v`,
+  `EX_MEM_Reg.v`, and `MEM.v` trim EX/MEM timing paths.
+- **D-Cache**: `dcache_pro.v` and `way_32Bx1024.v` isolate the control hit
+  comparator from the high-fanout data/WB match net and drop synchronous clear
+  on pure payload FFs.
+- **NPU & clock configuration**: `NPU.v` pipelines the legacy `dot_bank` offset
+  stage; `npu_elemwise.v` uses a 2-stage pipelined multiply (reflected in
+  `tests/npu_elemwise_test.cc`); `Platform/sw/app/platform_config.h` sets
+  `PLATFORM_CLOCK_HZ = 90000000u`.
+
+### 2. Guardrail compliance
+
+Verified zero diff (`git diff be88625..f86aab9`) on:
+- All protected platform/hardware files: `Platform/hw/build_SoC.tcl`,
+  `Platform/hw/srcs/constrs_1/new/Arty-A7-100T-Master.xdc`,
+  `Platform/hw/srcs/sources_1/bd/MMIO/MMIO.bd` (and IP `.xci` files),
+  `Platform/hw/srcs/sources_1/imports/CSR.v`, and `Platform/sw/app/tflm_runner.cc`.
+- All M2-owned and M3-owned files.
+- External `CPU.v`, `NPU.v`, and `dcache_pro.v` module ports remain unchanged.
+
+### 3. Included files
+
+Three files were committed in `7366895` and sixteen files in `f86aab9`, followed
+by two documentation files (`docs/MEMBER1_HANDOFF.md` and `README.md`) in the
+doc-only follow-up commit:
+
+| File | Commit | Purpose |
+| --- | --- | --- |
+| `Platform/hw/srcs/npu_core_2d.v` | `7366895` | Expand A-Buffer from 64 KiB (`16` RAMB36) to 128 KiB (`32` RAMB36) |
+| `tests/npu_core_2d_test.cc` | `7366895` | Add `M = 1` dynamic-skip shape regressions (`1×2048×512`, `1×512×2048`, `1×64×125`) |
+| `tests/npu_matmul_test.cc` | `7366895` | Add `M = 1` dynamic-skip NPU integration cases |
+| `Platform/hw/srcs/NPU.v` | `f86aab9` | Pipeline legacy `dot_bank` offset stage for 90 MHz timing |
+| `Platform/hw/srcs/npu_elemwise.v` | `f86aab9` | 2-stage pipelined INT8 elementwise multiply |
+| `Platform/hw/srcs/sources_1/imports/ALU_barrel_shifter.v` | `f86aab9` | Streamlined barrel shifter critical path |
+| `Platform/hw/srcs/sources_1/imports/Backend_top.v` | `f86aab9` | `stall_clear` / `predict_valid_raw_o` RAS decoupling & pending buffer trim |
+| `Platform/hw/srcs/sources_1/imports/BranchUnit.v` | `f86aab9` | Compact combinational branch resolution |
+| `Platform/hw/srcs/sources_1/imports/EX_MEM_Reg.v` | `f86aab9` | EX/MEM pipeline timing isolation |
+| `Platform/hw/srcs/sources_1/imports/Exec.v` | `f86aab9` | EX stage critical path optimization |
+| `Platform/hw/srcs/sources_1/imports/ID_Reg.v` | `f86aab9` | Drop synchronous clear on pure payload `reg_pc` / `reg_pc4` |
+| `Platform/hw/srcs/sources_1/imports/MEM.v` | `f86aab9` | MEM stage critical path optimization |
+| `Platform/hw/srcs/sources_1/imports/PipelineCtrl.v` | `f86aab9` | Drop `~redirect_flush` from `req_inst_o` |
+| `Platform/hw/srcs/sources_1/imports/RAS.v` | `f86aab9` | Expose decoupled `predict_valid_raw_o` on top of `0676fe6` |
+| `Platform/hw/srcs/sources_1/imports/SRTDivider.v` | `f86aab9` | Isolate divider setup timing path |
+| `Platform/hw/srcs/sources_1/imports/dcache_pro.v` | `f86aab9` | Isolate control hit comparator from high-fanout data/WB match net |
+| `Platform/hw/srcs/sources_1/imports/way_32Bx1024.v` | `f86aab9` | Drop synchronous clear on pure payload FFs |
+| `Platform/sw/app/platform_config.h` | `f86aab9` | Raise `PLATFORM_CLOCK_HZ` to `90000000u` (90 MHz) |
+| `tests/npu_elemwise_test.cc` | `f86aab9` | Update pipeline latency expectations for 2-stage multiply |
+| `docs/MEMBER1_HANDOFF.md` | doc follow-up | Document Milestone 3 architecture, Vivado 90 MHz, provenance & board logs |
+| `README.md` | doc follow-up | Update default clock note and add 90 MHz + 128 KiB A-Buffer board results |
+
+### 4. Verification results (`f86aab9`)
+
+#### A. Verilator and Host regressions (16/16 PASS)
+
+- `make test test-cfu-v2-encoding test-dcache test-cpu`: All 16 targets passed with zero errors or warnings:
+  - `test-cpu`: `PASS cpu_core_test RV32IM+Zicbom+CUSTOM0+120KiB-BERT (2546999 cycles, checksum=0xffe4d630)` (zero cycle regression).
+  - `test-dcache`: `PASS dcache_pro 128KiB 4-way BRAM-tag suite (2444 cycles, rm=27, wm=23)`.
+  - `test-core2d` / `test-rtl`: `BERT_FFN_OUT (125×512×2048)`: `total=1221120, dma=761278, mac=1126656, wb=216686, overlap=674202`; plus new `M=1` shape regressions (`1×2048×512`, `1×512×2048`, `1×64×125`).
+  - `test-host`: 5/5 public BERT golden cases passed.
+  - `test-elemwise-rtl`, `test-elemwise`, `test-add`, `test-transpose-mean`, `test-softmax`, `test-postprocess`, `test-writeback*`, `test-cfu-v2-encoding`, `test-uart`: All passed.
+
+#### B. Vivado 2024.1 post-route timing & utilization (`90.000 MHz`)
+
+- **Clock**: `clk_out2_MMIO_clk_wiz_0_1` = **90.000 MHz (`11.111 ns`)**, **0 Errors**, **0 Critical Warnings** across `synth_1` and `impl_1`.
+- **Timing Summary (`post_route_timing_summary.rpt`)**:
+  - **WNS = `+0.070 ns`** (`0 / 138,188` failing endpoints).
+  - **WHS = `+0.009 ns`** (`0 / 138,032` failing endpoints; `clk_out2` intra-clock hold `+0.088 ns`).
+  - **WPWS = `+0.206 ns`** (`0 / 43,239` failing endpoints).
+- **Utilization (`post_route_utilization_top.rpt` & `post_route_utilization_npu.rpt`)**:
+  - **Top SoC**: `38,469` Slice LUTs (`60.68%`), `34,414` Slice Registers (`27.14%`), `102 / 135` Block RAM Tiles (`75.56%`: `75` RAMB36 + `54` RAMB18), `156 / 240` DSP48E1s (`65.00%`).
+  - **NPU (`MMIO_i/NPU_0/inst`)**: `9,242` LUTs, `4,230` FFs, `41` RAMB36 + `32` RAMB18 (`core_2d`: `34` RAMB36 + `24` RAMB18 + `128` DSP; `u_elemwise`: `8` RAMB18 + `20` DSP; `postprocess`: `4` DSP; `row_buffer`: `2` RAMB36; legacy v1 `a_mem`+`b_mem`: `5` RAMB36), `152` DSP48E1s.
+
+#### C. Build provenance & artifact manifest (`f86aab9`)
+
+- **FPGA bitstream**: `Vivado v.2024.1 (lin64)`
+- **RV32 software**: `SiFive GCC 10.1.0-2020.08.2` via `make -j4 sw_build`
+
+| Artifact | Size (bytes) | Modified (+0800) | SHA-256 |
+| --- | ---: | --- | --- |
+| `Platform/build/out.bit` | 3,825,888 | `2026-12-18 23:01:43` | `5832c7d7880d582e14467b3e263b7c4280a55a7185018253a1485d8386024bfc` |
+| `Platform/build/boot/boot.hex` | 234 | `2026-12-04 16:39:39` | `e2ba3b79230a1b76d3ee9414eb6e1e8c8f6132cc93360c697d15cad9832af098` |
+| `Platform/build/board-90mhz/main.bin` | 116,308 | `2026-12-18 21:59:46` | `8a782b5ac82b6f935eb3d23194a0aa4e1f8e5a6ca231c697cb6848c9a2cd21e1` |
+| `Platform/build/sw/main.bin` | 42,669,960 | `2026-12-18 21:51:40` | `52e0579fbc954d0a31ec01bf8b006890e7c669f17441fc6de542d76af0f2186a` |
+| `Platform/build/sw/main.elf` | 50,576,168 | `2026-12-18 21:51:40` | `ad5e24c91d5d9912176ef03b779e6f8d90f556bb5b82b731b01a0b093e2b2260` |
+| `post_route_timing_summary.rpt` | 15,698,314 | `2026-12-18 23:16:22` | `be061100e5947d361a8af930ca5854a1d5dfe7f5244f92c15ccedb230d5866ee` |
+| `post_route_utilization_top.rpt` | 14,144 | `2026-12-18 23:16:22` | `f11e0959f3d7e966af94d11b9044894088ff38648ef0b77830de569a65c684bc` |
+| `post_route_utilization_npu.rpt` | 22,672 | `2026-12-18 23:16:22` | `c6b1dcb5d5b7ecb88bbb22974eaee7a103bbcf5762e899f4248001a21c02b15b` |
+| `board_g2g3_90mhz.log` | 25,389 | `2026-12-18 23:16:22` | `2afe6dabf5d777a30cd240801bdcf8ae44274af6c3312560f86b3e513da16b7f` |
+| `board_bert_90mhz.log` | 6,547 | `2026-12-18 23:16:22` | `8fc8da5ae43c3b6c8a52050949dad0ae4bd0f5dfb3dad6f4771073e71b8776d5` |
+
+### 5. Arty A7-100T 90.000 MHz physical board results (`f86aab9`)
+
+- **G2/G3 Board Regression**: **`MEMBER2 G2 PASS jobs=15`**, **`MEMBER2 G3 PASS total_jobs=28`**, **`MEMBER2 BOARD REGRESSION PASS`** (`output_mismatch=0`, `fallback=0`).
+  - `125×512×2048` `dense_bias`: `DMA 1,697,813 → 892,465`, `MAC 1,126,656`, `WB 253,696`, `overlap 803,046`, `core 1,715,420 → 1,224,426`.
+  - `125×512×2048` `unaligned_strided_no_bias`: `DMA 900,056`, `MAC 1,126,656`, `WB 257,591`, `overlap 807,467`, `core 1,715,218 → 1,227,770`.
+- **Menu `i`**: `Clock: 90000000 Hz`, `Active model: bert_medium_int8.tflite`.
+- **Menu `t`**: **`Total PASS: 5, Total FAIL: 0`**, `178/178` V2 GEMM per case (`FC=50 BMM=128 RUN30=178 config_fail=0 run_fail=0 legacy=0 reference=0`, **890/890 zero fallback**) and `162/162` elementwise ops per case (`ADD=67 MUL=60 SUB=18 SQDIFF=17 fallback=0`).
+
+| Public case | 80 MHz `main` (`0676fe6`) | 90 MHz + 128 KiB A-Buffer (`f86aab9`) | Time at 90 MHz |
+| --- | ---: | ---: | ---: |
+| 0 | 256,839,281 | 256,419,138 | 2,849 ms |
+| 1 | 256,756,676 | 256,364,543 | 2,848 ms |
+| 2 | 256,843,813 | 256,434,453 | 2,849 ms |
+| 3 | 256,903,584 | 256,498,802 | 2,849 ms |
+| 4 | 257,065,696 | 256,677,574 | 2,851 ms |
+| **Total** | **1,284,409,050 (`16.055 s`)** | **1,282,394,510 (`14.249 s`)** | **-11.25% time (`1.127×`)** |
+
+*(Relative to the 65 MHz pre-merge baseline at `20,676,514,057 cycles / 318.100 s`, cycles drop by **93.80%** and wall-clock time drops by **95.52%** (`22.32×` speedup).)*
+
+- **Menu `c`** (Case 0 profiled, `Total PASS: 1, Total FAIL: 0`, `257,155,886 cycles` / `2,857 ms`):
+
+| Operator (calls) | 90 MHz (`f86aab9`) cycles |
+| --- | ---: |
+| `SOFTMAX` (8) | 70,351,319 |
+| `FULLY_CONNECTED` (50) | 47,031,965 |
+| `ADD` (67) | 44,807,133 |
+| `MUL` (60) | 24,600,635 |
+| `MEAN` (34) | 19,966,469 |
+| `BATCH_MATMUL` (16) | 17,760,565 |
+| `RESHAPE` (33) | 10,662,980 |
+| `TRANSPOSE` (32) | 10,296,624 |
+| `SQUARED_DIFFERENCE` (17) | 4,662,296 |
+| `SUB` (18) | 3,898,052 |
+| `RSQRT` (17) | 1,734,318 |
+| `TANH` (1) | 437,736 |
+| `GATHER` (1) | 219,529 |
+| `QUANTIZE` (1) | 50,237 |
+| `STRIDED_SLICE` (1) | 10,063 |
+| `CAST` (1) | 9,303 |
+| `DEQUANTIZE` (1) | 6,260 |
+
+`FULLY_CONNECTED` drops by `-3.65M` cycles per case via the 128 KiB A-Buffer, while DDR3-bound operators scale slightly in CPU cycles at 90 MHz vs 80 MHz, yielding a net `-2.01M` total 5-case cycle reduction and `-11.25%` wall-clock runtime.
+
+---
 
 ## Milestone 2: 4-lane INT8 elementwise SIMD CFU and 80 MHz timing closure (`975ec35`)
 

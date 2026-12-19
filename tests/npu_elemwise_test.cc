@@ -280,7 +280,7 @@ int main() {
 
   // 5. Sweep exact pipeline timing corners: delay 0..9 cycles between PRIME and STEP/DRAIN
   //    plus defensive interlock when CFG/EXEC_SYNC/QUERY arrives mid-flight.
-  for (int mode : {0, 2, 3}) {  // 4-stage (MUL), 5-stage (SUB), 6-stage (SQDIFF)
+  for (int mode : {0, 2, 3}) {  // 5-stage (MUL), 6-stage (SUB), 7-stage (SQDIFF)
     if (mode == 0) {
       assert(tb.Cmd(1, 1u << 30, PackOutParams(-6, 10, -128, 127)) == 0);
       assert(tb.Cmd(2, PackModeRs1(0, 0), PackModeRs2(5, -7)) == 0);
@@ -299,7 +299,7 @@ int main() {
     const uint32_t e0 = tb.Cmd(5, w0, w1);
     const uint32_t e1 = tb.Cmd(5, w1, w2);
     const uint32_t e2 = tb.Cmd(5, w2, w0);
-    const int min_ready_delay = (mode == 0) ? 4 : (mode == 2 ? 5 : 6);
+    const int min_ready_delay = (mode == 0) ? 5 : (mode == 2 ? 6 : 7);
 
     for (int delay = 0; delay <= 9; ++delay) {
       assert(tb.Cmd(6, w0, w1) == 0);

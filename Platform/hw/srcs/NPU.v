@@ -91,9 +91,10 @@ module NPU (
     reg [1:0] load_bank;
     reg [1:0] last_bank;
     reg [10:0] issue_index;
-    reg read_valid, product_valid, reduce_valid;
-    reg [3:0] read_mask;
+    reg read_valid, offset_valid, product_valid, reduce_valid;
+    reg [3:0] read_mask, offset_mask;
     reg [31:0] a_word;
+    reg signed [8:0] a_s9 [0:3];
     (* ram_style = "block" *) reg [31:0] a_mem [0:1023];
     wire [31:0] sums [0:3];
     reg result_valid, quant_valid, dot_writeback;
@@ -302,17 +303,24 @@ module NPU (
         M_AXI_ARVALID = v2_active ? core_arvalid : (state == ADDRESS);
     end
 
+    integer a_lane;
     always @(posedge clk) begin
         if (accepted && !load_b)
             a_mem[load_index[9:0]] <= M_AXI_RDATA;
         if (issuing)
             a_word <= a_mem[issue_index[9:0]];
+        if (read_valid) begin
+            for (a_lane = 0; a_lane < 4; a_lane = a_lane + 1) begin
+                a_s9[a_lane] <= $signed({a_word[8*a_lane + 7], a_word[8*a_lane +: 8]}) + a_offset;
+            end
+        end
     end
 
     genvar bank, lane;
     generate for (bank = 0; bank < 4; bank = bank + 1) begin : dot_bank
         (* ram_style = "block" *) reg [31:0] b_mem [0:1023];
         reg [31:0] b_word;
+        reg signed [8:0] b_s9 [0:3];
         reg signed [17:0] product [0:3];
         reg signed [18:0] pair01, pair23;
         reg signed [31:0] accumulator;
@@ -338,13 +346,13 @@ module NPU (
                                              {{13{pair23[18]}}, pair23};
         end
         for (lane = 0; lane < 4; lane = lane + 1) begin : simd
-            wire [7:0] a_byte = a_word[8*lane +: 8];
             wire [7:0] b_byte = b_word[8*lane +: 8];
-            wire signed [8:0] a = $signed({a_byte[7], a_byte}) + a_offset;
             wire signed [8:0] b = $signed({b_byte[7], b_byte}) + b_offset;
             always @(posedge clk) begin
                 if (read_valid && enabled)
-                    product[lane] <= read_mask[lane] ? a * b : 18'sd0;
+                    b_s9[lane] <= b;
+                if (offset_valid && enabled)
+                    product[lane] <= offset_mask[lane] ? a_s9[lane] * b_s9[lane] : 18'sd0;
             end
         end
     end endgenerate
@@ -384,9 +392,11 @@ module NPU (
             last_bank <= 0;
             issue_index <= 0;
             read_valid <= 0;
+            offset_valid <= 0;
             product_valid <= 0;
             reduce_valid <= 0;
             read_mask <= 0;
+            offset_mask <= 0;
             result_valid <= 0;
             quant_valid <= 0;
             dot_writeback <= 0;
@@ -408,7 +418,9 @@ module NPU (
             v12_done <= 0;
             core_start <= 0;
             read_valid <= issuing;
-            product_valid <= read_valid;
+            offset_valid <= read_valid;
+            offset_mask <= read_mask;
+            product_valid <= offset_valid;
             reduce_valid <= product_valid;
             if (issuing) begin
                 issue_index <= issue_index + 11'd1;
@@ -608,8 +620,8 @@ module NPU (
                     end
                 end
                 DRAIN: if (M_AXI_RVALID && M_AXI_RLAST) state <= REPLY;
-                MAC: if (!issuing && !read_valid && !product_valid &&
-                         !reduce_valid) begin
+                MAC: if (!issuing && !read_valid && !offset_valid &&
+                         !product_valid && !reduce_valid) begin
                     result_valid <= 1;
                     state <= dot_stage ? STAGE : (dot_writeback ? WRITE_START : REPLY);
                 end
