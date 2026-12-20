@@ -2,10 +2,69 @@
 
 Wen (314551151) · BERT-Medium INT8 · Arty A7-100T · 21 December 2026
 
-**Five public cases passed in 675,981,207 Invoke cycles (7.5109023 s at
-90 MHz).** All 40 output bytes matched A5. The NPU completed 590 of 590
-GEMM jobs. No job took a legacy or reference route, and no elementwise
-operation fell back.
+**The default A11 build passed 5/5 public inputs in 618,742,669 Invoke
+cycles (6.874919 s at 90 MHz).** The five pairs of FP32 words matched
+the control byte for byte. All 590 GEMM jobs succeeded, with zero legacy,
+reference or elementwise fallbacks.
+
+## A11 board results
+
+The paired experiment used `cae1f69` plus the A11 patch. Switching
+`BERT_ATTENTION_SOFTMAX_ROWS` from 0 to 1 saved **57,658,212 cycles
+(8.525%)** across five inputs. Case 0 Softmax fell from 20,315,213 to
+8,527,273 cycles (**58.03%**) in menu `c`. Both measurements include
+Member 3's Softmax and Mean work. The percentages measure the incremental
+effect of enabling row reuse on that baseline.
+
+The default build used the working tree of `feat/member2-softmax-row-reuse`
+on `cdeae00` (PR #13). A Git comparison found identical tracked files in
+`cae1f69` and `cdeae00` before applying A11. The default build used the
+same A11 graph as the pair and a revised Makefile. Its firmware hash and
+cycle count differ from the explicitly enabled experiment.
+
+| Public case | OFF cycles | ON cycles | Default cycles | FP32 word 0 | FP32 word 1 |
+| --- | ---: | ---: | ---: | --- | --- |
+| 0 | 135,198,251 | 123,666,248 | 123,678,842 | `3d9cfc4a` | `3e515062` |
+| 1 | 135,167,415 | 123,638,571 | 123,646,184 | `3dcf91d9` | `3e3effc0` |
+| 2 | 135,237,045 | 123,707,485 | 123,719,625 | `3c8b8aec` | `3dc51aa1` |
+| 3 | 135,303,692 | 123,775,068 | 123,784,540 | `3dc19d8e` | `3e5ca6df` |
+| 4 | 135,438,034 | 123,898,853 | 123,913,478 | `3cfb2d43` | `3e23f66f` |
+| **Menu t total** | **676,344,437** | **618,686,225** | **618,742,669** | | |
+
+UART printed 6,874 ms for the default run. Its separate case 0 benchmark
+(`b`) took 123,678,112 cycles. Profiling (`c`) took 124,359,087 cycles,
+including 8,528,270 for eight Softmax calls. Count only menu `t` for
+offload totals. Each case had 38 FC and 80 BMM jobs, 25 CLS nodes,
+eight identity ADD pairs with zero copies, 51 ADD calls and 118 successful
+RUN30 commands. The default build skipped 696,390 weight and 3,933 bias
+cache lines per case.
+
+### How row reuse works
+
+A5 must produce a uniform score tensor and A10 must prove that both
+adjacent ADDs preserve it. The executor checks the connecting tensor IDs,
+INT8 shapes `[1, 8, 125, 125]` and disjoint buffers. If a check fails,
+the original Softmax runs at full size. When eligible, the existing kernel
+evaluates one 125-element row. The executor restores both dimension
+pointers, propagates kernel errors and replicates the exact row on success.
+It uses a byte fill for uniform output and copies the whole row otherwise.
+
+Six of eight calls qualified on every public input. Each saved 999 rows,
+leaving 2,006 of 8,000 rows to evaluate. The **74.925%** reduction counts
+rows. It does not measure elapsed time. PV BMM still receives a full tensor.
+
+## Files discussed by the team
+
+| Responsibility | Files and review scope |
+| --- | --- |
+| Member 1 · hardware | [npu_core_2d.v](../Platform/hw/srcs/npu_core_2d.v) and [npu_core_2d_test.cc](../tests/npu_core_2d_test.cc) cover the 128 KiB A-Buffer and M=1 support. The A11 patch leaves RTL unchanged. |
+| Member 2 · GEMM and cache | [bert_gemm_v2.h](../Platform/sw/app/bert_gemm_v2.h) contains the shape allowlist and read-only CBO checks. [FC tests](../tests/bert_fc_v2_test.h) and [GEMM tests](../tests/bert_gemm_v2_test.h) cover the extra shapes. |
+| Member 2 · graph execution | [micro_graph.cc](../Platform/sw/tflm_patches/tensorflow/lite/micro/micro_graph.cc) implements Q/K, CLS, identity ADD and Softmax row reuse. [bert_a5_qk_stats.h](../Platform/sw/app/bert_a5_qk_stats.h) defines counters. [tflm_runner.cc](../Platform/sw/app/tflm_runner.cc) prints them. |
+| Member 2 · build and acceptance | [Makefile](../Platform/sw/Makefile) sets defaults. [A10 control](../tests/run_bert_attention_add_test.py) and [A11 regression](../tests/run_bert_softmax_rows_test.py) check graph outputs and routes. |
+| Member 3 · kernels | [softmax.h](../Platform/sw/tflm_patches/tensorflow/lite/kernels/internal/reference/softmax.h), [reduce.h](../Platform/sw/tflm_patches/tensorflow/lite/kernels/internal/reference/reduce.h) and [reduce.cc](../Platform/sw/tflm_patches/tensorflow/lite/micro/kernels/reduce.cc) provide the underlying Softmax and Mean optimizations. See [Softmax tests](../tests/softmax_regression.cc) and [Transpose/Mean tests](../tests/transpose_mean_regression.cc). |
+| Shared review boundary | The team considered [add.h](../Platform/sw/tflm_patches/tensorflow/lite/kernels/internal/reference/integer_ops/add.h) for identity ADD. A10 handles it in the graph. A11 leaves both that kernel and [transpose.h](../Platform/sw/tflm_patches/tensorflow/lite/kernels/internal/reference/transpose.h) unchanged. |
+
+## Earlier board results · PR #13
 
 The measured firmware combined `812bb33` (including Member 3's Softmax
 and Mean changes) with the local Member 2 CLS, LTO and attention ADD
@@ -13,7 +72,7 @@ changes. The controlled ADD experiment on `013df1e` saved **12.75%**
 of five-case cycles. A separate unmodified `812bb33` measurement would
 be needed to isolate the combined Member 2 gain on that revision.
 
-## Final board results
+### A10 comparison and PR #13 integration
 
 Menu `t` measures five calls to `interpreter.Invoke()`. All three runs
 used the 90 MHz configuration. The first two columns of cycles are the
@@ -37,7 +96,7 @@ Neither is included in the five-case totals.
 
 ### Expected counters per inference
 
-| Counter | A5 at 90 MHz | Final defaults at 90 MHz |
+| Counter | A5 at 90 MHz | PR #13 defaults at 90 MHz |
 | --- | --- | --- |
 | Q/K matched / filled / skipped | 8 / 6 / 48 | 8 / 6 / 48 |
 | Nodes restricted to the CLS row | 0 | 25 |
@@ -46,7 +105,7 @@ Neither is included in the five-case totals.
 | ADD / MUL / SUB / SQDIFF | 67 / 54 / 18 / 17 | 51 / 54 / 18 / 17 |
 | ADD pairs skipped / same buffer / copies | 0 / 0 / 0 | 8 / 8 / 0 |
 
-The final run reported 118 eligible, attempted and successful jobs per
+The PR #13 run reported 118 eligible, attempted and successful jobs per
 sample. Across five samples this gives 190 FC and 400 BMM jobs. Each
 of the 10 BMM operator calls submitted eight jobs. Configuration failures,
 run failures, legacy routes, reference routes and elementwise fallbacks
@@ -86,7 +145,7 @@ run outside the per-kernel timers. Other kernels also varied between runs.
 
 Member 1 provided the 128 KiB A-Buffer and 90 MHz hardware. Member 2
 used the existing CFU interface and original model. The A5 integration
-tree was `f9818773251a25a23d563c5b6f42a08452e6b6ee`. The final firmware
+tree was `f9818773251a25a23d563c5b6f42a08452e6b6ee`. The PR #13 measurement
 included additional uncommitted software changes. Keep its build log,
 source diff, both new host tests and UART transcript together when reviewing it.
 
@@ -231,6 +290,7 @@ applying A10 to the integration tree.
   python3 tests/run_bert_attention_qk_test.py
   python3 tests/run_bert_cls_test.py
   python3 tests/run_bert_attention_add_test.py
+  python3 tests/run_bert_softmax_rows_test.py
 )
 ```
 
@@ -249,7 +309,16 @@ second ADD destination before Softmax. It also checks a modified mask
 on a private copy. Expected results include 25 CLS nodes, eight skipped
 pairs, zero copies, 51 ADD calls and 118 GEMM jobs per input.
 
+The A11 regression checks six reused calls, two full calls and 5,994
+saved rows per case. The 20,000,000 checkpoint bytes include the
+Softmax outputs. The host tests also compare all 40 final bytes.
+
 ### Build and run
+
+`BERT_ATTENTION_SOFTMAX_ROWS` defaults to 1 only for BERT-Medium when
+both Q/K and ADD skipping are enabled. Set it to 0 for the A11 control.
+Forcing it to 1 without either prerequisite produces a compile-time error.
+Use separate build directories for each configuration.
 
 In [Platform/sw/Makefile](../Platform/sw/Makefile), `BERT_CLS_ONLY` and
 `BERT_LTO` default to 1 for the basename `bert_medium_int8.tflite` and 0
@@ -286,6 +355,72 @@ Check for all five status lines, the five output pairs and the summary
 inside `t`. Compare the sum of the five individual cycle counts with the
 summary. Exclude the two separate case 0 runs from both job and cycle totals.
 
+## Files requested for PR review
+
+The reviewers asked for the raw UART transcript, individual cycle counts,
+offload counters and a Git tree SHA. Keep the raw logs byte-for-byte intact.
+The tables above are summaries. Attach the evidence ZIP to the PR thread.
+
+| Run | Files to retain | What to check |
+| --- | --- | --- |
+| A11 default | `terminal.log` (exact copy of `final-uart.log`), `build.log`, `a10.log`, `a11.log` | Five cases, 618,742,669 cycles, ten output words and 590 successful jobs. |
+| A11 control and candidate | `off/uart.log`, `on/uart.log`, both build logs, `manifest.json`, `member2-a11.patch`, `firmware.sha256` | Match each log to its mode. The manifest records the experimental base, patch and firmware hashes. |
+| Version and integrity | `revision.txt`, `artifacts.sha256`, `build-artifacts.sha256` | The revision identifies the reviewed source. The first checksum list covers the ZIP contents. The second identifies the retained default binary, model and graph outside the ZIP. |
+| PR #13 | `member2-90mhz-cae1f69.zip` | Earlier 675,981,207-cycle run. Raw UART SHA-256 `5af4aff521ff75b7dc0024dc6b4aae9918aab2575dc3bbe9dc23dd93c0c2272b`. |
+| A5 integration | `bert-90mhz-12.751s-terminal-extract.log` | Terminal extract only. Commit `da879ff781673b2025e15d651216843dbf1c4d5b`, tree `f9818773251a25a23d563c5b6f42a08452e6b6ee`. The original capture ends before inference results. |
+
+### Package the recorded A11 runs
+
+Run from the integration repository root after committing the reviewed
+source. The commands use the original local log directories. The commit
+identifies the review snapshot. The board run preceded that commit.
+
+```bash
+(
+  set -eo pipefail
+  final="$HOME/AAML/member2-a11-final-logs"
+  pair="$HOME/AAML/member2-a11-pair-_6086gzg"
+  fw="$(cat "$final/build-path.txt")/sw/main.bin"
+  graph=Platform/sw/tflm_patches/tensorflow/lite/micro/micro_graph.cc
+  model=Platform/sw/models/bert_medium_int8.tflite
+  git diff --quiet HEAD -- Platform/sw tests docs/MEMBER2_HANDOFF.md
+  git ls-files --error-unmatch tests/run_bert_softmax_rows_test.py
+  sha256sum -c "$final/firmware.sha256"
+  (cd "$pair" && sha256sum -c firmware.sha256)
+  echo "ba87080ebbed6ba2ac54339ee3ac85dc44fccf68453b8908b5c330b32dc105c8  $fw" | sha256sum -c -
+  echo "f3611095a3644b88d5eb56d7c59087876e76b63f9b297810c7ba2630c4941773  $graph" | sha256sum -c -
+  out=$(mktemp -d "$HOME/AAML/member2-a11-review.XXXXXX")
+  mkdir "$out/off" "$out/on"
+  cp "$final/final-uart.log" "$out/terminal.log"
+  cp "$final/final-build.log" "$out/build.log"
+  cp "$final"/{a10,a11}.log "$out/"
+  cp "$pair"/{manifest.json,member2-a11.patch,firmware.sha256} "$out/"
+  for mode in off on; do
+    cp "$pair/$mode"/{uart,build}.log "$out/$mode/"
+  done
+  grep -aFq 'Cycles: 618742669' "$out/terminal.log"
+  grep -aFq 'Cycles: 676344437' "$out/off/uart.log"
+  grep -aFq 'Cycles: 618686225' "$out/on/uart.log"
+  git show -s --format='Review commit %H%nTree %T%nParents %P%n%s' HEAD > "$out/revision.txt"
+  {
+    sha256sum "$fw" | awk '{print $1"  main.bin"}'
+    sha256sum "$graph" "$model"
+  } > "$out/build-artifacts.sha256"
+  cd "$out"
+  sha256sum *.log *.json *.patch *.txt firmware.sha256 build-artifacts.sha256 \
+    off/*.log on/*.log > artifacts.sha256
+  sha256sum -c artifacts.sha256
+  python3 -m zipfile -c "$out.zip" *.log *.json *.patch *.txt *.sha256 off on
+  python3 -m zipfile -t "$out.zip"
+  sha256sum "$out.zip"
+)
+```
+
+After extraction, run `sha256sum -c artifacts.sha256` at the archive
+root. Verifying the two firmware manifests separately requires the original
+binaries. For menu `t`, sum the five `success=118` fields. Exclude the
+separate `b` and `c` runs, which each add 118 jobs to an unfiltered count.
+
 ## Evidence and limitations
 
 Vivado 2024.1 met the 90 MHz timing constraints (WNS +0.070 ns, WHS
@@ -297,8 +432,12 @@ This RTL test is outside the host checks above.
 
 | Recorded artifact | SHA-256 |
 | --- | --- |
-| Integrated 90 MHz firmware | `cf099ea0853edbd4f08f394dafc6a4badfb771a75488aa0e3f9db5d5216937b1` |
-| Integrated MicroGraph overlay | `6051b2fe83aef561a5ca03b0e0518baf31232577539ce5bf69a7a64d0bffd407` |
+| A11 default firmware | `ba87080ebbed6ba2ac54339ee3ac85dc44fccf68453b8908b5c330b32dc105c8` |
+| A11 OFF firmware | `0a84deb984c4bcf54205d6ec6ca6354f95bc82ba8e03426f5388a6022c9c3a97` |
+| A11 ON firmware | `b1fadd4f3ec77fef295d93dc95f2acf382c1c0082d70ce49d7f46a24e82dc77b` |
+| A11 MicroGraph overlay | `f3611095a3644b88d5eb56d7c59087876e76b63f9b297810c7ba2630c4941773` |
+| PR #13 firmware | `cf099ea0853edbd4f08f394dafc6a4badfb771a75488aa0e3f9db5d5216937b1` |
+| PR #13 MicroGraph overlay | `6051b2fe83aef561a5ca03b0e0518baf31232577539ce5bf69a7a64d0bffd407` |
 | A10 OFF firmware | `ae32a85bee27c798654c3c3424005d2ab58c54860168ceab304e686addb2231b` |
 | A10 ON firmware | `f7bd73233b40ed4cc93bd07a73fbe431b86ae6e7e8cc403bb894ede9de8397fc` |
 | Original INT8 model | `8cf3d6968b5d58fb2cef9fc25cbcfbf30cf7bbd950e1e7ceb0860980d204d07a` |

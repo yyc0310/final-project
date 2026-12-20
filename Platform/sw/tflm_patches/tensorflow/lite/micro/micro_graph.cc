@@ -25,6 +25,7 @@ limitations under the License.
 #include "tensorflow/lite/schema/schema_generated.h"
 
 
+#include <cstdint>
 #include "bert_a5_qk_stats.h"
 #if BERT_ATTENTION_ADD_SKIP
 #if !BERT_ATTENTION_QK_SKIP
@@ -578,7 +579,94 @@ static bool Match(const Model* m,const SubGraph* g,SubgraphAllocations& a,
 }  // namespace member2_a10
 
 #endif
+#if BERT_ATTENTION_SOFTMAX_ROWS
+#if !BERT_ATTENTION_QK_SKIP || !BERT_ATTENTION_ADD_SKIP
+#error A11 requires QK and ADD skipping
+#endif
+namespace member2_a11 {
+// A5 filled all scores with one byte and A10 proved both ADDs are
+// identities. Carry that proof only across these adjacent graph edges.
+struct Proof {
+  int mul = -1;
+  int input = -1;
+  size_t next = 0;
+
+  void Filled(size_t i, int id) {
+    mul = id;
+    input = -1;
+    next = i + 1;
+  }
+  void IdentityPair(size_t i, int x, int z) {
+    input = (next == i && x == mul && mul >= 0) ? z : -1;
+    mul = -1;
+    next = i + 2;
+  }
+};
+
+// Softmax reduces only the last axis. Keep the original kernel and
+// quantization, then replicate its first row at the original output lifetime.
+class SingleRow {
+ public:
+  void Begin(const Proof& proof, size_t i, const TfLiteNode& node,
+             const SubGraph* g, SubgraphAllocations& a) {
+    if (proof.input < 0 || i != proof.next || !node.inputs || !node.outputs ||
+        node.inputs->size != 1 || node.outputs->size != 1 ||
+        node.inputs->data[0] != proof.input) return;
+    const int x = proof.input, y = node.outputs->data[0];
+    const auto* ts = g->tensors();
+    if (!ts || y < 0 || unsigned(x) >= ts->size() || unsigned(y) >= ts->size() ||
+        x == y) return;
+    auto& in = a.tensors[x];
+    auto& out = a.tensors[y];
+    const int dims[] = {1, 8, 125, 125};
+    if (!member2_qk::Int8Shape(ts->Get(x), in, dims, 4) ||
+        !member2_qk::Int8Shape(ts->Get(y), out, dims, 4)) return;
+    const uintptr_t src = reinterpret_cast<uintptr_t>(in.data.raw);
+    const uintptr_t dst = reinterpret_cast<uintptr_t>(out.data.raw);
+    if ((src < dst ? dst - src : src - dst) < 125000u) return;
+    in_ = &in;
+    out_ = &out;
+    in_dims_ = in.dims;
+    out_dims_ = out.dims;
+    in.dims = reinterpret_cast<TfLiteIntArray*>(row_);
+    out.dims = reinterpret_cast<TfLiteIntArray*>(row_);
+  }
+  void Finish(TfLiteStatus status) {
+    if (!in_) return;
+    in_->dims = in_dims_;
+    out_->dims = out_dims_;
+    in_ = nullptr;
+    if (status != kTfLiteOk) return;
+    char* p = out_->data.raw;
+    // A uniform row is expected. Preserve exact kernel bytes even if
+    // the kernel distributes the rounding residual across columns.
+    int k = 1;
+    while (k < 125 && p[k] == p[0]) ++k;
+    if (k == 125) {
+      std::memset(p + 125, static_cast<unsigned char>(p[0]), 125000u - 125u);
+    } else {
+      for (unsigned n = 125; n < 125000u; n *= 2) {
+        const unsigned remaining = 125000u - n;
+        std::memcpy(p + n, p, n < remaining ? n : remaining);
+      }
+    }
+    ++bert_qk::Counters().softmax_reused;
+  }
+  ~SingleRow() { Finish(kTfLiteError); }
+ private:
+  TfLiteEvalTensor* in_ = nullptr;
+  TfLiteEvalTensor* out_ = nullptr;
+  TfLiteIntArray* in_dims_ = nullptr;
+  TfLiteIntArray* out_dims_ = nullptr;
+  alignas(TfLiteIntArray) int row_[5] = {4, 1, 1, 1, 125};
+};
+}  // namespace member2_a11
+#endif
+
 TfLiteStatus MicroGraph::InvokeSubgraph(int subgraph_idx) {
+#if BERT_ATTENTION_SOFTMAX_ROWS && BERT_ATTENTION_QK_SKIP && BERT_ATTENTION_ADD_SKIP
+  member2_a11::Proof proof;
+#endif
 #if BERT_CLS_ONLY
   member2_cls::RowViews views;
   bool cls=false;
@@ -631,6 +719,9 @@ TfLiteStatus MicroGraph::InvokeSubgraph(int subgraph_idx) {
       std::memset(out.data.raw,qk.value,125000);
       allocator_->ResetTempAllocations();
       ++bert_qk::Counters().filled;
+#if BERT_ATTENTION_SOFTMAX_ROWS && BERT_ATTENTION_ADD_SKIP
+      proof.Filled(i, qk.tensor);
+#endif
       qk_mul=-1;
       continue;
     }
@@ -662,6 +753,9 @@ TfLiteStatus MicroGraph::InvokeSubgraph(int subgraph_idx) {
           ++stats.add_copies;
         }
         ++stats.add_pairs;
+#if BERT_ATTENTION_SOFTMAX_ROWS && BERT_ATTENTION_QK_SKIP
+        proof.IdentityPair(i, p.x, p.z);
+#endif
         ++i;
         allocator_->ResetTempAllocations();
         continue;
@@ -678,7 +772,17 @@ TfLiteStatus MicroGraph::InvokeSubgraph(int subgraph_idx) {
 #endif
 
     TFLITE_DCHECK(registration->invoke);
+#if BERT_ATTENTION_SOFTMAX_ROWS && BERT_ATTENTION_QK_SKIP && BERT_ATTENTION_ADD_SKIP
+    member2_a11::SingleRow row;
+    if (registration->builtin_code == BuiltinOperator_SOFTMAX &&
+        proof.input >= 0 && i == proof.next) {
+      row.Begin(proof, i, *node, subgraphs_->Get(0), subgraph_allocations_[0]);
+    }
+#endif
     TfLiteStatus invoke_status = registration->invoke(context_, node);
+#if BERT_ATTENTION_SOFTMAX_ROWS && BERT_ATTENTION_QK_SKIP && BERT_ATTENTION_ADD_SKIP
+    row.Finish(invoke_status);
+#endif
 
     // All TfLiteTensor structs used in the kernel are allocated from temp
     // memory in the allocator. This creates a chain of allocations in the
