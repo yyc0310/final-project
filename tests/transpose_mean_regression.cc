@@ -36,29 +36,31 @@ void CheckTranspose(int rows, int columns, int depth, int offset) {
   assert(expected == actual);
 }
 
-void CheckMean(int depth, int axis, bool keep_dims) {
+void CheckMean(int depth, int axis, bool keep_dims, int offset = 0) {
   const int in_dims[] = {1, 125, depth};
   const int out_dims[] = {1, 125, 1};
   const int output_rank = keep_dims ? 3 : 2;
-  std::vector<int8_t> input(125 * depth), expected(125), actual(125);
+  std::vector<int8_t> input(125 * depth + offset), expected(125), actual(125);
   for (int i = 0; i < 125 * depth; ++i) {
-    input[i] = (i * 13 + i / depth) % 256 - 128;
+    const int row = i / depth;
+    input[i + offset] = row == 0 ? -128 : row == 1 ? 127 :
+                        (i * 13 + row) % 256 - 128;
   }
   int index[3], resolved[1];
   int32_t sums[125];
   assert((tflite::baseline_ops::Mean<int8_t, int32_t>(
-      input.data(), in_dims, 3, expected.data(), out_dims, output_rank, &axis, 1,
+      input.data() + offset, in_dims, 3, expected.data(), out_dims, output_rank, &axis, 1,
       keep_dims, index, resolved, sums)));
   assert((tflite::reference_ops::Mean<int8_t, int32_t>(
-      input.data(), in_dims, 3, actual.data(), out_dims, output_rank, &axis, 1,
+      input.data() + offset, in_dims, 3, actual.data(), out_dims, output_rank, &axis, 1,
       keep_dims, index, resolved, sums)));
   assert(expected == actual);
 
   assert((tflite::baseline_ops::QuantizedMeanOrSum<int8_t, int32_t>(
-      input.data(), -13, 0.02f, in_dims, 3, expected.data(), 17, 0.003f,
+      input.data() + offset, -13, 0.02f, in_dims, 3, expected.data(), 17, 0.003f,
       out_dims, output_rank, &axis, 1, keep_dims, index, resolved, sums, false)));
   assert((tflite::reference_ops::QuantizedMeanOrSum<int8_t, int32_t>(
-      input.data(), -13, 0.02f, in_dims, 3, actual.data(), 17, 0.003f,
+      input.data() + offset, -13, 0.02f, in_dims, 3, actual.data(), 17, 0.003f,
       out_dims, output_rank, &axis, 1, keep_dims, index, resolved, sums, false)));
   assert(expected == actual);
 }
@@ -78,5 +80,8 @@ int main() {
       CheckMean(depth, -1, keep_dims);
     }
   }
-  std::puts("All 24 Transpose and Mean comparisons matched element for element.");
+  for (int offset : {1, 2, 3}) {
+    CheckMean(512, 2, true, offset);
+  }
+  std::puts("All 30 Transpose and Mean comparisons matched element for element.");
 }

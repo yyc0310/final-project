@@ -16,6 +16,7 @@ limitations under the License.
 #define TENSORFLOW_LITE_KERNELS_INTERNAL_REFERENCE_REDUCE_H_
 
 #include <algorithm>
+#include <cstdint>
 
 #include "ruy/profiler/instrumentation.h"  // from @ruy
 #include "tensorflow/lite/kernels/internal/common.h"
@@ -152,6 +153,32 @@ inline bool ReduceSumImpl(const In* input_data, const int* input_dims,
       axis[0] == 2 && (output_num_dims == 2 || output_num_dims == 3) &&
       input_dims[0] == output_dims[0] && input_dims[1] == output_dims[1] &&
       (output_num_dims == 2 || output_dims[2] == 1)) {
+#if defined(__GNUC__)
+    if ((reinterpret_cast<uintptr_t>(input_data) & 3) == 0) {
+      constexpr uint32_t kByteLanes = 0x00ff00ffu;
+      constexpr uint32_t kSignBits = 0x80808080u;
+      for (int64_t row = 0, rows = int64_t{input_dims[0]} * input_dims[1];
+           row < rows; ++row) {
+        uint32_t even = 0;
+        uint32_t odd = 0;
+        for (int col = 0; col < 512; col += 4) {
+          uint32_t word;
+          __builtin_memcpy(&word, __builtin_assume_aligned(input_data + col, 4),
+                           sizeof(word));
+          word ^= kSignBits;
+          even += word & kByteLanes;
+          odd += (word >> 8) & kByteLanes;
+        }
+        // Each 16-bit lane sums 128 unsigned bytes, so no carry crosses lanes.
+        // Undo the +128 bias applied to each signed byte by flipping its sign bit.
+        const int32_t sum = (even & 0xffffu) + (even >> 16) +
+                            (odd & 0xffffu) + (odd >> 16);
+        *output_data++ += sum - 512 * 128;
+        input_data += 512;
+      }
+      return true;
+    }
+#endif
     for (int batch = 0; batch < input_dims[0]; ++batch) {
       for (int row = 0; row < input_dims[1]; ++row) {
         int32_t sum0 = 0, sum1 = 0, sum2 = 0, sum3 = 0;
