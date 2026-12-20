@@ -26,6 +26,7 @@ limitations under the License.
 
 
 #include <cstdint>
+#include "tensorflow/lite/c/builtin_op_data.h"
 #include "bert_a5_qk_stats.h"
 #if BERT_ATTENTION_ADD_SKIP
 #if !BERT_ATTENTION_QK_SKIP
@@ -631,7 +632,13 @@ class SingleRow {
     in.dims = reinterpret_cast<TfLiteIntArray*>(row_);
     out.dims = reinterpret_cast<TfLiteIntArray*>(row_);
   }
-  void Finish(TfLiteStatus status) {
+  bool RestoreForMatch() {
+    if (!in_) return false;
+    in_->dims = in_dims_;
+    out_->dims = out_dims_;
+    return true;
+  }
+  void Finish(TfLiteStatus status, unsigned bytes=125000u) {
     if (!in_) return;
     in_->dims = in_dims_;
     out_->dims = out_dims_;
@@ -643,10 +650,10 @@ class SingleRow {
     int k = 1;
     while (k < 125 && p[k] == p[0]) ++k;
     if (k == 125) {
-      std::memset(p + 125, static_cast<unsigned char>(p[0]), 125000u - 125u);
+      std::memset(p + 125, static_cast<unsigned char>(p[0]), bytes - 125u);
     } else {
-      for (unsigned n = 125; n < 125000u; n *= 2) {
-        const unsigned remaining = 125000u - n;
+      for (unsigned n = 125; n < bytes; n *= 2) {
+        const unsigned remaining = bytes - n;
         std::memcpy(p + n, p, n < remaining ? n : remaining);
       }
     }
@@ -663,7 +670,149 @@ class SingleRow {
 }  // namespace member2_a11
 #endif
 
+#if BERT_ATTENTION_PV_ROWS
+#if !BERT_ATTENTION_SOFTMAX_ROWS || !BERT_CLS_ONLY
+#error PV row experiment requires A11 and CLS
+#endif
+namespace member2_pv {
+// A11 has proved that every head and query has the same probability row.
+// Validate the full path before reducing the first materialized tensor.
+struct Plan {
+  unsigned bmm = 0;
+  int edge[5] = {};
+  bool Match(const Model* m, const SubGraph* g, SubgraphAllocations& a,
+             unsigned s) {
+    const auto* ops=g->operators();
+    const auto* ts=g->tensors();
+    if (!ops || !ts || !m->buffers() || !g->inputs() || !g->outputs() ||
+        s>=ops->size() || ops->size()-s<9) return false;
+    const int codes[]={BuiltinOperator_SOFTMAX,BuiltinOperator_BATCH_MATMUL,
+      BuiltinOperator_TRANSPOSE,BuiltinOperator_RESHAPE,BuiltinOperator_FULLY_CONNECTED};
+    const int shape[][4]={{1,8,125,125},{1,8,125,64},{1,125,8,64},
+                          {125,512},{125,512}};
+    const int arity[]={1,2,2,2,3};
+    const auto valid=[&](int v){return v>=0 && unsigned(v)<ts->size();};
+    int aux[5]={};
+    for (int j=0;j<5;++j) {
+      const unsigned n=j?s+3+j:s;
+      const auto* op=ops->Get(n);
+      const auto& nr=a.node_and_registrations[n];
+      const auto* in=op->inputs();
+      const auto* out=op->outputs();
+      if (!nr.registration || !nr.registration->invoke ||
+          nr.registration->builtin_code!=codes[j] || !in || !out ||
+          int(in->size())!=arity[j] || out->size()!=1 ||
+          !nr.node.inputs || !nr.node.outputs ||
+          nr.node.inputs->size!=arity[j] || nr.node.outputs->size!=1) return false;
+      for (int k=0;k<arity[j];++k)
+        if (!valid(in->Get(k)) || nr.node.inputs->data[k]!=in->Get(k)) return false;
+      if (j && in->Get(0)!=edge[j-1]) return false;
+      if (j) aux[j]=in->Get(1);
+      const int v=edge[j]=out->Get(0);
+      if (!valid(v) || nr.node.outputs->data[0]!=v ||
+          !member2_qk::Int8Shape(ts->Get(v),a.tensors[v],shape[j],j<3?4:2))
+        return false;
+      for (int k=0;k<j;++k) if (edge[k]==v) return false;
+      const unsigned buf=ts->Get(v)->buffer();
+      if (buf>=m->buffers()->size()) return false;
+      const auto* bytes=m->buffers()->Get(buf)->data();
+      if (bytes && bytes->size()) return false;
+      if (j==1) {
+        const auto* opt=static_cast<const TfLiteBatchMatMulParams*>(nr.node.builtin_data);
+        if (!opt || opt->adj_x || opt->adj_y ||
+            !member2_qk::Int8Shape(ts->Get(aux[1]),a.tensors[aux[1]],shape[1],4))
+          return false;
+      }
+    }
+    const int filter[]={512,512};
+    if (!member2_qk::Int8Shape(ts->Get(aux[4]),a.tensors[aux[4]],filter,2)) return false;
+    const auto constant=[&](int id,const int32_t* expected,int count) {
+      const auto* spec=ts->Get(id);
+      const auto& t=a.tensors[id];
+      if (spec->is_variable() || spec->type()!=TensorType_INT32 ||
+          t.type!=kTfLiteInt32 || !t.dims || t.dims->size!=1 ||
+          t.dims->data[0]!=count || spec->buffer()>=m->buffers()->size()) return false;
+      const auto* b=m->buffers()->Get(spec->buffer())->data();
+      return b && b->size()==sizeof(int32_t)*count &&
+             static_cast<const void*>(b->data())==static_cast<const void*>(t.data.raw) &&
+             std::memcmp(b->data(),expected,b->size())==0;
+    };
+    const int32_t perm[]={0,2,1,3}, flat[]={125,512}, inferred[]={-1,512};
+    if (!constant(aux[2],perm,4) || (!constant(aux[3],flat,2) && !constant(aux[3],inferred,2))) return false;
+    // Reject any extra use or redefinition of the four internal tensors.
+    for (unsigned n=0;n<g->inputs()->size();++n) {
+      const int v=g->inputs()->Get(n);
+      if (v==aux[2] || v==aux[3]) return false;
+      for (int k=0;k<5;++k) if (v==edge[k]) return false;
+    }
+    for (unsigned n=0;n<g->outputs()->size();++n)
+      for (int k=0;k<4;++k) if (g->outputs()->Get(n)==edge[k]) return false;
+    for (unsigned n=0;n<ops->size();++n) {
+      const auto* op=ops->Get(n);
+      if (!op->inputs() || !op->outputs()) return false;
+      for (unsigned j=0;j<op->inputs()->size();++j) {
+        const int v=op->inputs()->Get(j);
+        for (unsigned k=0;k<4;++k)
+          if (v==edge[k] && (j || n!=s+4+k)) return false;
+      }
+      for (unsigned j=0;j<op->outputs()->size();++j) {
+        const int v=op->outputs()->Get(j);
+        if (v==aux[2] || v==aux[3]) return false;
+        for (unsigned k=0;k<5;++k)
+          if (v==edge[k] && n!=(k?s+3+k:s)) return false;
+      }
+    }
+    bmm=s+4;
+    return true;
+  }
+};
+
+// Borrow dimensions for one Eval only. The V tensor keeps all 125 keys.
+// The full CLS matcher must see the original dimensions before its own Eval.
+class Views {
+ public:
+  void Begin(Plan& p,TfLiteEvalTensor* t,unsigned i,bool cls) {
+    if (!p.bmm || i<p.bmm || i>p.bmm+3) return;
+    step_=i-p.bmm;
+    if (step_==3 && cls) return;
+    for(int j=0;j<2;++j) {
+      auto& v=t[p.edge[step_+j]];
+      saved_[j]=v.dims;
+      tensor_[j]=&v;
+      dims_[j][0]=v.dims->size;
+      for(int k=0;k<v.dims->size;++k) dims_[j][k+1]=v.dims->data[k];
+      const int edge=step_+j;
+      dims_[j][edge<2?3:(edge==2?2:1)]=1;
+      v.dims=reinterpret_cast<TfLiteIntArray*>(dims_[j]);
+    }
+  }
+  void Finish(TfLiteStatus status) {
+    if (!tensor_[0]) return;
+    for (int j=0;j<2;++j) tensor_[j]->dims=saved_[j];
+    tensor_[0]=nullptr;
+    if (status!=kTfLiteOk) return;
+    if (step_==0) ++bert_qk::Counters().pv_rows;
+    if (step_!=3) return;
+    // Residual ADD needs all 125 rows. Expand only after requantization.
+    char* dst=tensor_[1]->data.raw;
+    for (unsigned n=512;n<64000;n*=2)
+      std::memcpy(dst+n,dst,n<64000-n?n:64000-n);
+    ++bert_qk::Counters().projected_rows;
+  }
+  ~Views() { Finish(kTfLiteError); }
+ private:
+  int step_=0;
+  TfLiteEvalTensor* tensor_[2]={};
+  TfLiteIntArray* saved_[2]={};
+  alignas(TfLiteIntArray) int dims_[2][5];
+};
+}  // namespace member2_pv
+#endif
+
 TfLiteStatus MicroGraph::InvokeSubgraph(int subgraph_idx) {
+#if BERT_ATTENTION_PV_ROWS && BERT_ATTENTION_QK_SKIP
+  member2_pv::Plan pv;
+#endif
 #if BERT_ATTENTION_SOFTMAX_ROWS && BERT_ATTENTION_QK_SKIP && BERT_ATTENTION_ADD_SKIP
   member2_a11::Proof proof;
 #endif
@@ -779,9 +928,23 @@ TfLiteStatus MicroGraph::InvokeSubgraph(int subgraph_idx) {
       row.Begin(proof, i, *node, subgraphs_->Get(0), subgraph_allocations_[0]);
     }
 #endif
+#if BERT_ATTENTION_PV_ROWS && BERT_ATTENTION_QK_SKIP
+    member2_pv::Views pv_views;
+    pv_views.Begin(pv,subgraph_allocations_[subgraph_idx].tensors,unsigned(i),cls);
+#endif
     TfLiteStatus invoke_status = registration->invoke(context_, node);
+#if BERT_ATTENTION_PV_ROWS && BERT_ATTENTION_QK_SKIP
+    pv_views.Finish(invoke_status);
+#endif
 #if BERT_ATTENTION_SOFTMAX_ROWS && BERT_ATTENTION_QK_SKIP && BERT_ATTENTION_ADD_SKIP
+#if BERT_ATTENTION_PV_ROWS
+    // Eight consecutive 125-byte rows are now the packed head inputs.
+    const bool compact=row.RestoreForMatch() && invoke_status==kTfLiteOk &&
+        pv.Match(model_,subgraphs_->Get(0),subgraph_allocations_[0],unsigned(i));
+    row.Finish(invoke_status,compact?1000u:125000u);
+#else
     row.Finish(invoke_status);
+#endif
 #endif
 
     // All TfLiteTensor structs used in the kernel are allocated from temp

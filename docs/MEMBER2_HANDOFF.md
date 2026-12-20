@@ -2,6 +2,43 @@
 
 Wen (314551151) · BERT-Medium INT8 · Arty A7-100T · 21 December 2026
 
+## A12 board results
+
+**The default build passed 5/5 public inputs in 568,400,989 Invoke cycles
+(6.315567 s at 90 MHz).** UART reports 6,315 ms. The paired A12 switch
+test saved 50,515,625 cycles (8.17%) on A11. The separately rebuilt
+default image took 261,219 more cycles than paired ON.
+
+| Case | OFF | ON | Default | FP32 words in all three runs |
+|---|---:|---:|---:|---|
+| 0 | 123,661,189 | 113,539,213 | 113,592,808 | 3d9cfc4a 3e515062 |
+| 1 | 123,629,816 | 113,551,967 | 113,603,415 | 3dcf91d9 3e3effc0 |
+| 2 | 123,700,326 | 113,610,147 | 113,662,373 | 3c8b8aec 3dc51aa1 |
+| 3 | 123,767,917 | 113,660,280 | 113,711,167 | 3dc19d8e 3e5ca6df |
+| 4 | 123,896,147 | 113,778,163 | 113,831,226 | 3cfb2d43 3e23f66f |
+| Total | 618,655,395 | 568,139,770 | 568,400,989 | 40 bytes matched |
+
+A12 carries A11's identical probability rows through PV, Transpose,
+Reshape and output projection after checking the graph. V retains all
+125 keys. Six groups use 48 single-row PV jobs. Five projections expand
+before residual ADD. The last uses the existing CLS path. Each case retains
+38 FC and 80 BMM jobs. All 590 succeeded with no legacy, reference or
+elementwise fallback. Default case 0 took 113,596,769 cycles in menu b
+and 114,184,163 with profiling in menu c.
+
+The build starts at A11 69c1c68ad6f03046958e3c9af430de5329bec519 with local A12 changes.
+BERT-Medium enables BERT_ATTENTION_PV_ROWS by default with CLS, Q/K
+skip, ADD skip and Softmax row reuse enabled. Set BERT_ATTENTION_PV_ROWS=0
+for the control. Run [the PV regression](../tests/run_bert_pv_rows_test.py)
+to compare 32 checkpoints per case, reconstructing compact rows logically.
+
+The evidence ZIP contains terminal.log, off/terminal.log, on/terminal.log,
+build logs, host-regression.log, the paired manifest and patch, and
+artifacts.sha256 for archive verification. Firmware binaries are external.
+Default firmware SHA-256 is 5382a87204a7a06f910b64cb65bf45a3d3a15ea9282d9c03375df661decd45e6.
+
+## Previous A11 baseline
+
 **The default A11 build passed 5/5 public inputs in 618,742,669 Invoke
 cycles (6.874919 s at 90 MHz).** The five pairs of FP32 words matched
 the control byte for byte. All 590 GEMM jobs succeeded, with zero legacy,
