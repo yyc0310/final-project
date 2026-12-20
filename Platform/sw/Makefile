@@ -87,6 +87,12 @@ endif
 COMMON_FLAGS := $(ARCH_FLAGS) -O3 -g -ffunction-sections -fdata-sections -fno-builtin \
                 --param ggc-min-expand=0 --param ggc-min-heapsize=1024000 \
                 -MMD -MP
+# Limit the new defaults to the BERT-Medium firmware.
+BERT_MEDIUM_DEFAULT := $(if $(filter bert_medium_int8.tflite,$(MODEL_BASENAME)),1,0)
+BERT_LTO ?= $(BERT_MEDIUM_DEFAULT)
+ifeq ($(BERT_LTO),1)
+COMMON_FLAGS += -flto=2
+endif
 CFLAGS        := $(COMMON_FLAGS) -std=c11
 CXXFLAGS      := $(COMMON_FLAGS) -std=c++11 -fno-rtti -fno-exceptions -fpermissive
 CXXFLAGS      += -DBERT_USE_NPU=$(if $(filter 1,$(USE_SOFTWARE_CFU)),0,$(BERT_USE_NPU)) \
@@ -101,10 +107,17 @@ CXXFLAGS      += -DBERT_USE_NPU_V2_FC=$(BERT_USE_NPU_V2_FC) \
                 -DBERT_USE_NPU_ADD=$(BERT_USE_NPU_ADD) \
                 -DBERT_GEMM_V2_DIAGNOSTICS=$(BERT_GEMM_V2_DIAGNOSTICS)
 CXXFLAGS      += -DBERT_GEMM_V2_SKIP_MODEL_CLEAN=$(BERT_GEMM_V2_SKIP_MODEL_CLEAN)
+BERT_CLS_ONLY ?= $(BERT_MEDIUM_DEFAULT)
+CXXFLAGS += -DBERT_CLS_ONLY=$(BERT_CLS_ONLY)
 BERT_ATTENTION_QK_SKIP ?= 1
 CXXFLAGS += -DBERT_ATTENTION_QK_SKIP=$(BERT_ATTENTION_QK_SKIP)
+BERT_ATTENTION_ADD_SKIP ?= $(if $(filter 1,$(BERT_ATTENTION_QK_SKIP)),$(BERT_MEDIUM_DEFAULT),0)
+CXXFLAGS += -DBERT_ATTENTION_ADD_SKIP=$(BERT_ATTENTION_ADD_SKIP)
 APP_CXXFLAGS  := $(CXXFLAGS) $(DEFINES)
 LDFLAGS       := $(ARCH_FLAGS) -T $(LINKER_SCRIPT) -nostartfiles -Wl,--gc-sections -Wl,--no-relax
+ifeq ($(BERT_LTO),1)
+LDFLAGS += -O3 -fno-builtin -flto=2
+endif
 LDLIBS        := -lm -lstdc++ -lc
 
 INCLUDES := -I. -I$(APP_SRC_DIR) -I$(PROJECT_SRC_DIR) -I$(GEN_DIR) -I$(MICRO_SRC_DIR) \
@@ -280,7 +293,7 @@ ifeq ($(TFLM_MODEL_ENABLED),1)
 $(TFLM_OBJ_DIR)/$(APP_SRC_DIR)/tflm_runner.o: $(GEN_DIR)/model_data.h
 endif
 
-$(SYSCALLS_OBJ): $(SYSCALLS_SRC)
+$(SYSCALLS_OBJ): $(SYSCALLS_SRC) $(ROW_WRITEBACK_CONFIG)
 	@$(MKDIR) $(dir $@)
 	$(CC) $(CFLAGS) $(INCLUDES) -c $< -o $@
 
@@ -290,12 +303,12 @@ $(STARTUP_OBJ): $(STARTUP_SRC)
 
 ifeq ($(TFLM_MODEL_ENABLED),1)
 $(APP_CC_OBJS) $(TFLM_OBJS): $(TFLM_PATCH_STAMP) $(ROW_WRITEBACK_CONFIG)
+endif
 
 $(ROW_WRITEBACK_CONFIG): FORCE
 	@$(MKDIR) $(dir $@)
 	@printf '%s\n' '$(CXXFLAGS)' > "$@.tmp"
 	@if cmp -s "$@.tmp" "$@"; then rm -f "$@.tmp"; else mv -f "$@.tmp" "$@"; fi
-endif
 $(APP_CC_OBJS): FORCE
 
 $(TFLM_SRC_STAMP):

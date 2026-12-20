@@ -169,6 +169,11 @@ void RunInference(bool one_sample, bool profile = false) {
         
     model_io_verify_output(output, sample_index);
     const auto& qk_stats = bert_qk::Counters();
+    printf("CLS: enabled=%u nodes=%u\n", (unsigned)BERT_CLS_ONLY, qk_stats.cls_nodes);
+    printf("A10 enabled=%u pairs=%u same=%u copies=%u copied_bytes=%u\n",
+           unsigned(BERT_ATTENTION_ADD_SKIP), qk_stats.add_pairs,
+           qk_stats.add_pairs-qk_stats.add_copies, qk_stats.add_copies,
+           qk_stats.add_copies*125000u);
     printf("A5 QK: enabled=%u matched=%u filled=%u skipped=%u\n",
            (unsigned)BERT_ATTENTION_QK_SKIP, qk_stats.matched,
            qk_stats.filled, qk_stats.skipped);
@@ -194,7 +199,7 @@ void RunInference(bool one_sample, bool profile = false) {
            (unsigned)routes.skipped_b_lines,
            (unsigned)routes.skipped_bias_lines);
     printf("V2 shape counts:");
-    for (unsigned i = 0; i < 7; ++i) printf(" %u", routes.shapes[i]);
+    for (auto count : routes.shapes) printf(" %u", count);
     putchar('\n');
     for (unsigned i = 1; i < unsigned(bert_accel::gemm_v2::Reason::kCount); ++i) {
       if (routes.reasons[i]) printf("V2/legacy reason %s: %u\n",
