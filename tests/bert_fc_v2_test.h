@@ -47,7 +47,7 @@ inline void Invoke(const bert_gemm_v2_test::Fixture& f, int8_t* out, bool origin
 inline void Run(int& fault, uint64_t& observed) {
   bert_accel::V2FCMode() = true; bert_accel::V2BMMMode() = false;
   const int shapes[][3] = {{125,512,512},{125,2048,512},{125,512,2048},
-                          {1,512,512},{1,2,512}};
+                          {1,512,512},{1,2,512},{1,2048,512},{1,512,2048}};
   for (const auto& shape : shapes) for (bool biased : {true, false}) {
     bert_gemm_v2_test::Fixture f(shape[0], shape[1], shape[2], biased);
     // FC uses dense tensors and flattens both leading dimensions.

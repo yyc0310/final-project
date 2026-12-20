@@ -187,7 +187,8 @@ inline void InvalidJobs() {
 }
 inline void Run(int& fault, uint64_t& observed_runs) {
   const int shapes[][3] = {{125,512,512},{125,2048,512},{125,512,2048},
-                          {1,512,512},{1,2,512},{125,125,64},{125,64,125}};
+                          {1,512,512},{1,2,512},{125,125,64},{125,64,125},
+                          {1,2048,512},{1,512,2048},{1,64,125}};
   for (const auto& shape : shapes) for (bool biased : {false, true}) {
     Fixture f(shape[0], shape[1], shape[2], biased);
     if (biased) {
@@ -254,7 +255,7 @@ inline void Run(int& fault, uint64_t& observed_runs) {
       assert(Quantize(value, scalar.job) == std::max(-128, std::min(127, actual)));
     }
   }
-  std::puts("PASS Phase 2 GEMM gate: seven shapes, independent arithmetic, failure propagation and whole-matrix recovery");
+  std::puts("PASS Phase 2 GEMM gate: ten shapes, independent arithmetic, failure propagation and whole-matrix recovery");
 }
 }  // namespace bert_gemm_v2_test
 #endif

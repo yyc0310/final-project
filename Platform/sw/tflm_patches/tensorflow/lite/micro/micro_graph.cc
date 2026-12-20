@@ -26,6 +26,15 @@ limitations under the License.
 
 
 #include "bert_a5_qk_stats.h"
+#if BERT_ATTENTION_ADD_SKIP
+#if !BERT_ATTENTION_QK_SKIP
+#error Attention ADD skip requires the A5 graph helpers
+#endif
+#include "tensorflow/lite/kernels/internal/reference/integer_ops/add.h"
+#endif
+#if BERT_CLS_ONLY
+#include <cstring>
+#endif
 #if BERT_ATTENTION_QK_SKIP
 #include <cfloat>
 #include <cstring>
@@ -177,6 +186,174 @@ static bool Match(const Model* m, const SubGraph* g, SubgraphAllocations& alloc,
 }  // namespace member2_qk
 #endif
 
+#if BERT_CLS_ONLY
+namespace member2_cls {
+// Exact tail of the supported graph. IDs only identify candidates. Check the
+// registered kernels, edges, live shapes, reduction axes and slice below.
+struct Entry { int code, a, b, c, width; };
+static const Entry tail[] = {
+  {BuiltinOperator_FULLY_CONNECTED,477,22,21,512},
+  {BuiltinOperator_ADD,478,460,-1,512},
+  {BuiltinOperator_MEAN,479,3,-1,1},
+  {BuiltinOperator_SQUARED_DIFFERENCE,479,480,-1,512},
+  {BuiltinOperator_MEAN,481,3,-1,1},
+  {BuiltinOperator_ADD,482,145,-1,1},
+  {BuiltinOperator_RSQRT,483,-1,-1,1},
+  {BuiltinOperator_MUL,484,20,-1,512},
+  {BuiltinOperator_MUL,479,485,-1,512},
+  {BuiltinOperator_MUL,480,485,-1,512},
+  {BuiltinOperator_SUB,19,487,-1,512},
+  {BuiltinOperator_ADD,486,488,-1,512},
+  {BuiltinOperator_FULLY_CONNECTED,489,18,17,2048},
+  {BuiltinOperator_FULLY_CONNECTED,490,16,15,512},
+  {BuiltinOperator_ADD,491,489,-1,512},
+  {BuiltinOperator_MEAN,492,3,-1,1},
+  {BuiltinOperator_SQUARED_DIFFERENCE,492,493,-1,512},
+  {BuiltinOperator_MEAN,494,3,-1,1},
+  {BuiltinOperator_ADD,495,145,-1,1},
+  {BuiltinOperator_RSQRT,496,-1,-1,1},
+  {BuiltinOperator_MUL,497,14,-1,512},
+  {BuiltinOperator_MUL,492,498,-1,512},
+  {BuiltinOperator_MUL,493,498,-1,512},
+  {BuiltinOperator_SUB,13,500,-1,512},
+  {BuiltinOperator_ADD,499,501,-1,512}
+};
+
+// Older TFLM schemas predate the offset field.
+template<class T> static auto Offset(const T* p,int) -> decltype(p->offset()) {
+  return p->offset();
+}
+template<class T> static bool Offset(const T*,long){ return false; }
+
+static bool Match(const Model* m, const SubGraph* g, SubgraphAllocations& a) {
+  const auto* ops=g->operators();
+  const auto* ts=g->tensors();
+  if (!ops || ops->size()!=358 || !ts || ts->size()<508 || !m->buffers() ||
+      !g->outputs() || g->outputs()->size()!=1 || g->outputs()->Get(0)!=507 ||
+      !g->inputs()) return false;
+  const auto internal=[](int id){ return id>=478 && id<=502; };
+  for(unsigned j=0;j<g->inputs()->size();++j)
+    if(internal(g->inputs()->Get(j))) return false;
+  const auto shape=[&](int id,int rank,int width,int rows) {
+    const auto* t=ts->Get(id);
+    const auto& v=a.tensors[id];
+    if(t->is_variable() || t->type()!=TensorType_INT8 || !t->shape() ||
+       int(t->shape()->size())!=rank || !v.dims || v.dims->size!=rank ||
+       v.type!=kTfLiteInt8 || !v.data.raw) return false;
+    for(int j=0;j<rank;++j) {
+      int want=j==rank-1?width:(j==rank-2?rows:1);
+      if(t->shape()->Get(j)!=want || v.dims->data[j]!=want) return false;
+    }
+    return true;
+  };
+  const auto constant=[&](int id,const int32_t* want,int count) {
+    const auto* t=ts->Get(id);
+    const auto& v=a.tensors[id];
+    if(t->is_variable() || t->type()!=TensorType_INT32 ||
+       t->buffer()>=m->buffers()->size() || v.type!=kTfLiteInt32 ||
+       !v.dims || v.dims->size!=1 || v.dims->data[0]!=count ||
+       !v.data.raw) return false;
+    const auto* b=m->buffers()->Get(t->buffer())->data();
+    return b && b->size()==sizeof(int32_t)*count &&
+      static_cast<const void*>(v.data.raw)==static_cast<const void*>(b->data()) &&
+      std::memcmp(want,b->data(),b->size())==0;
+  };
+  const int32_t axis[]={2}, begin[]={0,0,0}, end[]={0,1,512}, stride[]={1,1,1};
+  if(!constant(3,axis,1) || !constant(7,begin,3) || !constant(8,end,3) ||
+     !constant(9,stride,3) || !shape(477,2,512,125) || !shape(460,3,512,125) ||
+     !shape(503,2,512,1) || !shape(145,0,1,1)) return false;
+  const int vectors[]={20,19,14,13};
+  for(int id:vectors)
+    if(!shape(id,1,512,1) && !shape(id,2,512,1) && !shape(id,3,512,1))
+      return false;
+
+  for(int i=328;i<=353;++i) {
+    const auto* op=ops->Get(i);
+    const auto& nr=a.node_and_registrations[i];
+    const auto* in=op->inputs();
+    const auto* out=op->outputs();
+    if(!nr.registration || !nr.registration->invoke || !in || !out ||
+       out->size()!=1 || out->Get(0)!=i+150 || !nr.node.inputs ||
+       !nr.node.outputs || nr.node.outputs->size!=1 ||
+       nr.node.outputs->data[0]!=i+150 || nr.node.inputs->size!=int(in->size()))
+      return false;
+    for(unsigned k=0;k<in->size();++k)
+      if(nr.node.inputs->data[k]!=in->Get(k)) return false;
+    if(i==353) {
+      const auto* s=op->builtin_options_as_StridedSliceOptions();
+      if(nr.registration->builtin_code!=BuiltinOperator_STRIDED_SLICE ||
+         in->size()!=4 || in->Get(0)!=502 || in->Get(1)!=7 ||
+         in->Get(2)!=8 || in->Get(3)!=9 || !s || Offset(s,0) || s->begin_mask()!=5 ||
+         s->end_mask()!=5 || s->shrink_axis_mask()!=2 ||
+         s->new_axis_mask()!=0 || s->ellipsis_mask()!=0) return false;
+      continue;
+    }
+    const Entry& e=tail[i-328];
+    const unsigned n=e.c>=0?3:(e.b>=0?2:1);
+    if(nr.registration->builtin_code!=e.code || in->size()!=n ||
+       in->Get(0)!=e.a || (n>1 && in->Get(1)!=e.b) ||
+       (n>2 && in->Get(2)!=e.c) || !shape(i+150,i==328?2:3,e.width,125))
+      return false;
+    const unsigned buf=ts->Get(i+150)->buffer();
+    if(buf>=m->buffers()->size()) return false;
+    const auto* stored=m->buffers()->Get(buf)->data();
+    if(stored && stored->size()) return false;
+    if(e.code==BuiltinOperator_MEAN) {
+      const auto* opt=op->builtin_options_as_ReducerOptions();
+      if(!opt || !opt->keep_dims()) return false;
+    }
+    if(e.code==BuiltinOperator_FULLY_CONNECTED) {
+      const int depth=i==341?2048:512;
+      if(!shape(e.b,2,depth,e.width)) return false;
+    }
+  }
+  // No consumers outside the certified suffix, no other definitions.
+  for(unsigned i=0;i<ops->size();++i) {
+    const auto* op=ops->Get(i);
+    if(!op->inputs() || !op->outputs()) return false;
+    for(unsigned j=0;j<op->outputs()->size();++j) {
+      const int x=op->outputs()->Get(j);
+      if((internal(x) && (i<328 || i>352)) || x==3 || x==7 || x==8 || x==9 ||
+         (i>=328 && (x==460 || x==477))) return false;
+    }
+    if(i>=328 && i<=353) continue;
+    for(unsigned j=0;j<op->inputs()->size();++j)
+      if(internal(op->inputs()->Get(j))) return false;
+  }
+  return true;
+}
+
+// Redirect only Eval metadata. Do not modify FlatBuffer dimensions, data
+// pointers, allocation sizes, quantization or the prepared kernel state.
+class RowViews {
+ public:
+  void Begin(TfLiteEvalTensor* tensors) {
+    tensors_=tensors;
+    if(!tensors_) return;
+    for(int j=0;j<27;++j) {
+      auto& t=tensors_[Id(j)];
+      saved_[j]=t.dims;
+      const int rank=t.dims->size;
+      for(int k=0;k<=rank;++k) dims_[j][k]=k?t.dims->data[k-1]:rank;
+      dims_[j][rank-1]=1;
+      t.dims=reinterpret_cast<TfLiteIntArray*>(dims_[j]);
+    }
+  }
+  void Restore() {
+    if(!tensors_) return;
+    for(int j=0;j<27;++j) tensors_[Id(j)].dims=saved_[j];
+    tensors_=nullptr;
+  }
+  ~RowViews(){ Restore(); }
+ private:
+  static int Id(int j){ return j==0?460:476+j; }
+  TfLiteEvalTensor* tensors_=nullptr;
+  TfLiteIntArray* saved_[27];
+  alignas(TfLiteIntArray) int dims_[27][4];
+};
+}  // namespace member2_cls
+#endif
+
 namespace {
 
 const char* OpNameFromRegistration(const TfLiteRegistration* registration) {
@@ -294,7 +471,118 @@ TfLiteStatus MicroGraph::FreeSubgraphs() {
   return kTfLiteOk;
 }
 
+#if BERT_ATTENTION_ADD_SKIP
+
+namespace member2_a10 {
+using member2_qk::Int8Shape;
+using member2_qk::Quant;
+struct Plan { int x, z; };
+
+// A zero RHS alone does not guarantee an identity after requantization.
+// Use the INT8 ADD kernel's parameters and check all possible score bytes.
+static bool Identity(const Tensor* x,const Tensor* rhs,const Tensor* out,
+                     const int8_t* data,int n) {
+  double a,b,c;
+  int zx,zr,zo;
+  if(!data || !Quant(x,a,zx) || !Quant(rhs,b,zr) || !Quant(out,c,zo)) return false;
+  for(int i=0;i<n;++i) if(int(data[i])!=zr) return false;
+  ArithmeticParams p{};
+  p.left_shift=20;
+  p.input1_offset=-zx; p.input2_offset=-zr; p.output_offset=zo;
+  p.quantized_activation_min=-128; p.quantized_activation_max=127;
+  const double twice=2.0*std::max(a,b), scale=twice/((1<<20)*c);
+  if(!(scale>0 && scale<0.999999)) return false;
+  QuantizeMultiplierSmallerThanOneExp(a/twice,&p.input1_multiplier,&p.input1_shift);
+  QuantizeMultiplierSmallerThanOneExp(b/twice,&p.input2_multiplier,&p.input2_shift);
+  QuantizeMultiplierSmallerThanOneExp(scale,&p.output_multiplier,&p.output_shift);
+  for(int k=-128;k<=127;++k)
+    if(reference_integer_ops::AddFunc(int8_t(k),int8_t(zr),p)!=k) return false;
+  return true;
+}
+
+static bool Match(const Model* m,const SubGraph* g,SubgraphAllocations& a,
+                  unsigned i,Plan& result) {
+  const auto* ops=g->operators();
+  const auto* ts=g->tensors();
+  if(!ops || !ts || !m->buffers() || !g->inputs() || !g->outputs() ||
+     i==0 || i>=ops->size() || ops->size()-i<3) return false;
+  const int kinds[]={BuiltinOperator_MUL,BuiltinOperator_ADD,
+                     BuiltinOperator_ADD,BuiltinOperator_SOFTMAX};
+  int edge[3]={},rhs[2]={};
+  const auto valid=[&](int v){return v>=0 && unsigned(v)<ts->size();};
+  for(int j=0;j<4;++j) {
+    const auto* op=ops->Get(i-1+j);
+    const auto& nr=a.node_and_registrations[i-1+j];
+    const auto* in=op->inputs();
+    const auto* out=op->outputs();
+    unsigned count=j==3?1:2;
+    if(!nr.registration || !nr.registration->invoke ||
+       nr.registration->builtin_code!=kinds[j] || !in || in->size()!=count ||
+       !out || out->size()!=1 || !valid(out->Get(0)) || !nr.node.inputs ||
+       !nr.node.outputs || nr.node.inputs->size!=int(count) ||
+       nr.node.outputs->size!=1 || nr.node.outputs->data[0]!=out->Get(0)) return false;
+    for(unsigned k=0;k<count;++k)
+      if(!valid(in->Get(k)) || nr.node.inputs->data[k]!=in->Get(k)) return false;
+    if(j && in->Get(0)!=edge[j-1]) return false;
+    if(j==3) break;
+    edge[j]=out->Get(0);
+    if(j) {
+      const auto* opt=op->builtin_options_as_AddOptions();
+      if(!opt || opt->fused_activation_function()!=ActivationFunctionType_NONE) return false;
+      rhs[j-1]=in->Get(1);
+    }
+  }
+  const int dense[]={1,8,125,125}, mask[]={1,1,1,125};
+  for(int j=0;j<3;++j) {
+    int v=edge[j];
+    const auto* s=ts->Get(v);
+    if(v==rhs[0] || v==rhs[1] || !Int8Shape(s,a.tensors[v],dense,4) ||
+       s->buffer()>=m->buffers()->size()) return false;
+    const auto* stored=m->buffers()->Get(s->buffer())->data();
+    if(stored && stored->size()) return false;
+    for(int k=0;k<j;++k) if(v==edge[k]) return false;
+    for(unsigned k=0;k<g->inputs()->size();++k) if(g->inputs()->Get(k)==v) return false;
+    for(unsigned k=0;k<g->outputs()->size();++k) if(g->outputs()->Get(k)==v) return false;
+  }
+  const int r=rhs[0],s=rhs[1];
+  if(!Int8Shape(ts->Get(r),a.tensors[r],mask,4) ||
+     !Int8Shape(ts->Get(s),a.tensors[s],nullptr,0) ||
+     ts->Get(s)->buffer()>=m->buffers()->size()) return false;
+  const auto* bytes=m->buffers()->Get(ts->Get(s)->buffer())->data();
+  if(!bytes || bytes->size()!=1 ||
+     static_cast<const void*>(a.tensors[s].data.raw)!=static_cast<const void*>(bytes->data()))
+    return false;
+  for(unsigned k=0;k<g->inputs()->size();++k) if(g->inputs()->Get(k)==s) return false;
+  // All three internal edges must have a single producer and consumer.
+  int uses[3]={},defs[3]={};
+  for(unsigned n=0;n<ops->size();++n) {
+    const auto* op=ops->Get(n);
+    if(!op->inputs() || !op->outputs()) return false;
+    for(unsigned j=0;j<op->inputs()->size();++j)
+      for(int k=0;k<3;++k) if(op->inputs()->Get(j)==edge[k]) ++uses[k];
+    for(unsigned j=0;j<op->outputs()->size();++j) {
+      int v=op->outputs()->Get(j);
+      if(v==s) return false;
+      for(int k=0;k<3;++k) if(v==edge[k]) ++defs[k];
+    }
+  }
+  for(int k=0;k<3;++k) if(uses[k]!=1 || defs[k]!=1) return false;
+  for(int j=0;j<2;++j) {
+    if(!Identity(ts->Get(edge[j]),ts->Get(rhs[j]),ts->Get(edge[j+1]),
+                 reinterpret_cast<const int8_t*>(a.tensors[rhs[j]].data.raw),j?1:125))
+      return false;
+  }
+  result.x=edge[0]; result.z=edge[2];
+  return true;
+}
+}  // namespace member2_a10
+
+#endif
 TfLiteStatus MicroGraph::InvokeSubgraph(int subgraph_idx) {
+#if BERT_CLS_ONLY
+  member2_cls::RowViews views;
+  bool cls=false;
+#endif
 #if BERT_ATTENTION_QK_SKIP
   int qk_mul=-1;
   member2_qk::Decision qk;
@@ -345,6 +633,39 @@ TfLiteStatus MicroGraph::InvokeSubgraph(int subgraph_idx) {
       ++bert_qk::Counters().filled;
       qk_mul=-1;
       continue;
+    }
+#endif
+#if BERT_CLS_ONLY
+    if (i==328 && subgraph_idx==0 && subgraphs_->size()==1) {
+      cls=member2_cls::Match(model_,subgraphs_->Get(0),subgraph_allocations_[0]);
+      if(cls) views.Begin(subgraph_allocations_[0].tensors);
+    }
+    if(cls && i==353) {
+      views.Restore();
+      cls=false;
+    }
+    if(cls) ++bert_qk::Counters().cls_nodes;
+#endif
+
+#if BERT_ATTENTION_ADD_SKIP
+    if (subgraph_idx==0 && subgraphs_->size()==1 &&
+        registration->builtin_code==BuiltinOperator_ADD) {
+      auto& a=subgraph_allocations_[0];
+      member2_a10::Plan p{};
+      if (member2_a10::Match(model_,subgraphs_->Get(0),a,unsigned(i),p)) {
+        const auto* x=a.tensors[p.x].data.raw;
+        auto* z=a.tensors[p.z].data.raw;
+        auto& stats=bert_qk::Counters();
+        // Preserve the planned Softmax input without rebinding arena pointers.
+        if (x!=z) {
+          std::memmove(z,x,125000u);
+          ++stats.add_copies;
+        }
+        ++stats.add_pairs;
+        ++i;
+        allocator_->ResetTempAllocations();
+        continue;
+      }
     }
 #endif
 // This ifdef is needed (even though ScopedMicroProfiler itself is a no-op with

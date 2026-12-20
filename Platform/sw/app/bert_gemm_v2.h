@@ -71,7 +71,7 @@ struct Stats {
   uint32_t configuration_failed = 0, run_failed = 0, commands30 = 0;
   uint32_t legacy = 0, reference = 0;
   uint32_t by_operator[3]{};
-  uint32_t shapes[7]{};
+  uint32_t shapes[10]{};
   uint32_t skipped_b_lines = 0, skipped_bias_lines = 0;
   uint32_t reasons[unsigned(Reason::kCount)]{};
 };
@@ -89,7 +89,7 @@ inline void Count(uint32_t& counter) {
 inline void RecordReference() { Count(Counters().reference); }
 inline void RecordLegacy() { Count(Counters().legacy); }
 
-// Deliberately bounded to the seven verified production categories. This is
+// Deliberately bounded to the supported GEMM categories. This is
 // a shape policy, never a public-sample/address/weight-dependent decision.
 inline int Shape(const Job& j) {
   if (j.m == 125 && j.n == 512 && j.k == 512) return 0;
@@ -99,6 +99,9 @@ inline int Shape(const Job& j) {
   if (j.m == 1 && j.n == 2 && j.k == 512) return 4;
   if (j.m == 125 && j.n == 125 && j.k == 64) return 5;
   if (j.m == 125 && j.n == 64 && j.k == 125) return 6;
+  if (j.m == 1 && j.n == 2048 && j.k == 512) return 7;
+  if (j.m == 1 && j.n == 512 && j.k == 2048) return 8;
+  if (j.m == 1 && j.n == 64 && j.k == 125) return 9;
   return -1;
 }
 namespace detail {
