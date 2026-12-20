@@ -870,3 +870,16 @@ The team runs `make test` before programming the integrated revision and
 records the commit alongside the board and Vivado results. Use menu `b` for
 quick latency checks, `c` for per-operator profiling, and `t` for final
 validation of all five public inputs.
+
+### INT8 MEAN threshold preprocessing
+
+During TFLM Prepare, the INT8 MEAN kernel builds 255 integer sum thresholds
+for eligible rank-3 tensors with a constant last-axis reduction of length 512
+and differing input/output quantization. Each threshold uses the existing
+floating-point scaling, zero-point adjustment, and rounding. Invoke reduces
+each row using the existing INT8 sum and maps the result through the threshold
+table with integer comparisons. Other configurations use the existing kernel.
+
+The table uses 1,020 bytes of persistent arena storage per eligible node.
+This preparation runs during `AllocateTensors()`, before the runner starts
+measuring `Invoke()`. The bundled model and evaluator are unchanged.
