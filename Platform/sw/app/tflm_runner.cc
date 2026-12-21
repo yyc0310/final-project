@@ -170,6 +170,11 @@ void RunInference(bool one_sample, bool profile = false) {
     model_io_verify_output(output, sample_index);
     const auto& qk_stats = bert_qk::Counters();
     printf("CLS: enabled=%u nodes=%u\n", (unsigned)BERT_CLS_ONLY, qk_stats.cls_nodes);
+    printf("A12 enabled=%u pv=%u expanded=%u\n",
+           unsigned(BERT_ATTENTION_PV_ROWS),qk_stats.pv_rows,qk_stats.projected_rows);
+    printf("A11 enabled=%u reused=%u rows_saved=%u\n",
+           unsigned(BERT_ATTENTION_SOFTMAX_ROWS), qk_stats.softmax_reused,
+           999u * qk_stats.softmax_reused);
     printf("A10 enabled=%u pairs=%u same=%u copies=%u copied_bytes=%u\n",
            unsigned(BERT_ATTENTION_ADD_SKIP), qk_stats.add_pairs,
            qk_stats.add_pairs-qk_stats.add_copies, qk_stats.add_copies,
